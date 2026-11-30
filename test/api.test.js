@@ -630,3 +630,108 @@ test('catálogo de livros: importa, busca, filtra, seleciona e recebe notas depo
   assert.equal(book.busca, undefined);
   assert.equal((await fetch(`${base}/books`)).status, 401);
 });
+
+test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta corrente', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-rec-'));
+  const mails = [];
+  const app = createApp({
+    dbPath: ':memory:',
+    uploadDir: path.join(dir, 'u'),
+    filesDir: path.join(dir, 'f'),
+    admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' },
+    mailer: async (m) => {
+      if (m.subject.includes('FALHA')) throw new Error('recusado');
+      mails.push(m);
+    },
+  });
+  const srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}/api`;
+  let cookie = '';
+  const call = async (method, p, body) => {
+    const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie }, body: body ? JSON.stringify(body) : undefined });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  try {
+    await call('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const beto = (await call('POST', '/users', { name: 'Beto', email: 'beto@example.com', password: 'senha-do-beto-123' })).body.id;
+    const cat = (await call('POST', '/categories', { name: 'Pagamentos' })).body.id;
+    const state = async () => (await call('GET', '/state')).body;
+    assert.equal((await state()).mail_enabled, true);
+
+    // validações
+    assert.equal((await call('POST', '/recurrences', { title: 'Aluguel', category_id: cat })).status, 400);
+    assert.equal((await call('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-01-31', interval_months: 5 })).status, 400);
+    assert.equal((await call('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-01-31', remind: [2] })).status, 400);
+
+    // dia 31 todo mês: em fevereiro cai no último dia
+    const rec = (await call('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-01-31', amount_cents: 450000, assignees: [beto], lead_days: 10, remind: [3, 0, -1] })).body.id;
+    assert.equal((await state()).tasks.length, 0); // ainda longe do vencimento
+    const at = (iso) => new Date(`${iso}T15:00:00Z`); // meio-dia em São Paulo
+    assert.deepEqual(await app.locals.tick(at('2030-01-20')), { created: 0, reminded: 0 });
+    assert.deepEqual(await app.locals.tick(at('2030-01-21')), { created: 1, reminded: 0 });
+    assert.deepEqual(await app.locals.tick(at('2030-01-22')), { created: 0, reminded: 0 }); // não duplica
+    let s = await state();
+    const jan = s.tasks[0];
+    assert.deepEqual([jan.title, jan.due_date, jan.amount_cents, jan.recurrence_id, jan.assignees, jan.status], ['Aluguel — jan/2030', '2030-01-31', 450000, rec, [beto], 'todo']);
+    assert.equal(s.recurrences[0].first_due, '2030-01-31');
+
+    // lembretes: 3 dias antes, no dia, e um de atraso; nunca repetidos
+    assert.equal((await app.locals.tick(at('2030-01-27'))).reminded, 0);
+    assert.equal((await app.locals.tick(new Date('2030-01-28T09:00:00Z'))).reminded, 0); // 6h em São Paulo: cedo demais
+    assert.equal((await app.locals.tick(at('2030-01-28'))).reminded, 1);
+    assert.equal((await app.locals.tick(at('2030-01-29'))).reminded, 0);
+    assert.equal((await app.locals.tick(at('2030-01-31'))).reminded, 1);
+    assert.equal((await app.locals.tick(at('2030-02-01'))).reminded, 1);
+    assert.equal((await app.locals.tick(at('2030-02-02'))).reminded, 0);
+    assert.deepEqual(mails.map((m) => m.subject), [
+      'Aluguel — jan/2030 vence em 3 dias (31/01)',
+      'Aluguel — jan/2030 vence hoje (31/01)',
+      'Aluguel — jan/2030 está atrasado (venceu em 31/01)',
+    ]);
+    assert.deepEqual(mails[0].to, ['beto@example.com']);
+    assert.match(mails[0].text, /Valor previsto: R\$ 4\.500,00/);
+
+    // registrar o pagamento: lança na conta corrente em nome de quem pagou e conclui a tarefa
+    const exp = (await call('POST', '/expenses', { date: '2030-02-02', description: 'Aluguel — jan/2030', amount_cents: 450000, paid_by: beto, task_id: jan.id })).body.id;
+    s = await state();
+    assert.deepEqual([s.tasks[0].status, s.tasks[0].expense_id], ['done', exp]);
+    assert.equal(s.expenses[0].paid_by, beto);
+    mails.length = 0;
+    assert.equal((await app.locals.tick(at('2030-02-03'))).reminded, 0); // tarefa paga não lembra mais
+
+    // fevereiro: gerada 10 dias antes do dia 28
+    assert.equal((await app.locals.tick(at('2030-02-17'))).created, 0);
+    assert.equal((await app.locals.tick(at('2030-02-18'))).created, 1);
+    s = await state();
+    const fev = s.tasks.find((t) => t.due_date === '2030-02-28');
+    assert.equal(fev.title, 'Aluguel — fev/2030');
+
+    // tarefa criada em cima da hora: sai só o lembrete mais recente, não um de cada marco
+    await call('PATCH', `/recurrences/${rec}`, { remind: [7, 3, 1, 0] });
+    assert.equal((await app.locals.tick(at('2030-02-28'))).reminded, 1);
+    assert.deepEqual(mails.map((m) => m.subject), ['Aluguel — fev/2030 vence hoje (28/02)']);
+
+    // excluir a tarefa gerada não a faz voltar; pausar e excluir a recorrência
+    await call('DELETE', `/tasks/${fev.id}`);
+    assert.equal((await app.locals.tick(at('2030-02-28'))).created, 0);
+    await call('PATCH', `/recurrences/${rec}`, { active: false });
+    assert.equal((await app.locals.tick(at('2030-03-25'))).created, 0);
+    assert.equal((await state()).recurrences[0].next_due, null);
+    assert.equal((await call('DELETE', `/categories/${cat}`)).status, 409);
+    assert.equal((await call('DELETE', `/recurrences/${rec}`)).status, 200);
+    assert.equal((await state()).tasks[0].recurrence_id, null);
+
+    // excluir o gasto desfaz a ligação com a tarefa
+    await call('DELETE', `/expenses/${exp}`);
+    assert.equal((await state()).tasks[0].expense_id, null);
+
+    // e-mail de teste
+    assert.deepEqual((await call('POST', '/mail/test', {})).body, { to: 'ana@example.com' });
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

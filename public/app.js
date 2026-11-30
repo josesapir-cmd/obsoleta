@@ -857,6 +857,21 @@ function depList(label, tasks, close) {
   );
 }
 
+function paymentInfo(t) {
+  const paid = t.expense_id && state.expenses.find((x) => x.id === t.expense_id);
+  const payer = paid && userById(paid.paid_by);
+  return el(
+    'p',
+    { class: 'pay-info' },
+    el('span', { 'aria-hidden': 'true' }, '↻'),
+    paid
+      ? `Pago: ${money(paid.amount_cents)} por ${payer ? payer.name : 'alguém'} em ${fmtDate(paid.date)}, lançado na conta corrente.`
+      : t.amount_cents
+        ? `Tarefa recorrente · valor previsto ${money(t.amount_cents)}`
+        : 'Tarefa recorrente'
+  );
+}
+
 function taskView(t) {
   const cat = state.categories.find((c) => c.id === t.category_id);
   const overdue = t.due_date && t.status !== 'done' && t.due_date < today();
@@ -865,12 +880,26 @@ function taskView(t) {
     id: t.id,
     title: t.title,
     onEdit: () => taskDialog(t),
-    actions: (close) =>
+    actions: (close) => [
+      owesPayment(t) &&
+        el(
+          'button',
+          {
+            class: 'btn primary',
+            type: 'button',
+            onclick: () => {
+              close();
+              payTask(t);
+            },
+          },
+          'Registrar pagamento'
+        ),
       el(
         'button',
         {
-          class: `btn${t.status === 'done' ? '' : ' done'}`,
+          class: `btn${t.status === 'done' || owesPayment(t) ? '' : ' done'}`,
           type: 'button',
+          title: owesPayment(t) ? 'Conclui sem lançar na conta corrente' : null,
           onclick: async () => {
             try {
               if (!(await setStatus(t, t.status === 'done' ? 'todo' : 'done'))) return;
@@ -880,8 +909,9 @@ function taskView(t) {
             close();
           },
         },
-        t.status === 'done' ? 'Reabrir' : '✓ Concluir'
+        t.status === 'done' ? 'Reabrir' : owesPayment(t) ? 'Concluir sem lançar' : '✓ Concluir'
       ),
+    ],
     details: (close) => el(
       'div',
       { class: 'details' },
@@ -900,6 +930,7 @@ function taskView(t) {
           ? t.assignees.map((id) => userById(id) && el('span', { class: 'person' }, avatar(id), userById(id).name))
           : el('span', { class: 'hint' }, 'Sem responsável')
       ),
+      t.recurrence_id != null && paymentInfo(t),
       t.description ? el('p', { class: 'rich' }, richText(t.description)) : el('p', { class: 'hint' }, 'Sem descrição.'),
       depList('Depende de', t.depends_on.map(taskById).filter(Boolean), close),
       depList('Libera ao ser concluída', dependents(t), close)
@@ -1144,6 +1175,10 @@ function openActivityTarget(a) {
   }
   if (a.kind === 'files' || a.kind === 'folders') return go('files', '#arquivos');
   if (a.kind === 'expenses') return go('ledger', '#conta');
+  if (a.kind === 'recurrences') {
+    go('tasks', '#tarefas');
+    return recurrencesDialog();
+  }
   if (a.kind === 'books') {
     go('books', '#catalogo');
     return a.target_id ? bookDialog(a.target_id) : undefined;
@@ -1310,6 +1345,10 @@ const taskById = (id) => state.tasks.find((t) => t.id === id);
 const blockers = (t) => t.depends_on.map(taskById).filter((d) => d && d.status !== 'done');
 const dependents = (t) => state.tasks.filter((o) => o.depends_on.includes(t.id));
 
+// Tarefa de pagamento ainda sem lançamento na conta corrente.
+const owesPayment = (t) => t.recurrence_id != null && t.amount_cents != null && !t.expense_id && t.status !== 'done';
+const payTask = (t) => expenseDialog(null, { description: t.title, amount_cents: t.amount_cents, task_id: t.id });
+
 // Muda a situação; ao concluir uma tarefa bloqueada, avisa antes (não impede).
 async function setStatus(t, next) {
   const open = blockers(t);
@@ -1422,6 +1461,8 @@ function card(t) {
               if (!confirm(`Reabrir a tarefa “${t.title}”? Ela volta para “A fazer”.`)) return;
               return act(() => setStatus(t, 'todo'));
             }
+            // Pagamento recorrente: concluir é registrar o pagamento na conta corrente.
+            if (owesPayment(t)) return payTask(t);
             const previous = t.status;
             let done = false;
             await act(async () => {
@@ -1454,6 +1495,7 @@ function card(t) {
         STATUS[t.status]
       ),
       t.due_date && el('span', { class: `due${overdue ? ' overdue' : ''}` }, overdue ? `Atrasada · ${fmtDate(t.due_date)}` : fmtDate(t.due_date)),
+      t.recurrence_id != null && el('span', { class: 'due', title: 'Tarefa recorrente' }, t.amount_cents ? `↻ ${money(t.amount_cents)}` : '↻'),
       t.comments > 0 && el('span', { class: 'due', title: 'Comentários' }, `💬 ${t.comments}`),
       el('span', { class: 'spacer' }),
       el('span', { class: 'avatars' }, t.assignees.map(avatar))
@@ -1554,7 +1596,7 @@ function tasksView() {
   return el(
     'main',
     { class: 'tasks' },
-    el('div', { class: 'toolbar' }, who, el('label', { class: 'check' }, hide, 'Ocultar concluídas')),
+    el('div', { class: 'toolbar' }, who, el('label', { class: 'check' }, hide, 'Ocultar concluídas'), el('span', { class: 'spacer' }), el('button', { class: 'btn', type: 'button', onclick: recurrencesDialog }, `↻ Recorrentes${state.recurrences.length ? ` (${state.recurrences.length})` : ''}`)),
     el(
       'div',
       { class: 'board' },
@@ -1934,6 +1976,152 @@ function filesView() {
   );
 }
 
+// ---------- tarefas recorrentes ----------
+
+const INTERVALS = [[1, 'Todo mês'], [2, 'A cada 2 meses'], [3, 'A cada trimestre'], [6, 'A cada semestre'], [12, 'Todo ano']];
+const REMINDERS = [[7, '7 dias antes'], [3, '3 dias antes'], [1, 'Na véspera'], [0, 'No dia'], [-1, 'Um dia depois, se não foi pago']];
+
+function recurrenceDialog(r) {
+  if (!state.categories.length) return toast('Crie uma categoria no quadro de tarefas antes.');
+  const people = state.users.filter((u) => u.active || (r && r.assignees.includes(u.id)));
+  formDialog({
+    title: r ? 'Editar tarefa recorrente' : 'Nova tarefa recorrente',
+    fields: [
+      { name: 'title', label: 'Nome', value: r && r.title, required: true, placeholder: 'Ex.: Aluguel' },
+      { name: 'amount', label: 'Valor previsto (R$)', value: r && r.amount_cents ? (r.amount_cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '', placeholder: '0,00', inputMode: 'decimal', hint: 'Opcional. Com valor, concluir a tarefa abre o lançamento na conta corrente já preenchido.' },
+      { name: 'first_due', label: 'Primeiro vencimento', type: 'date', value: r ? r.first_due : '', required: true, hint: 'Os próximos caem no mesmo dia. Em mês mais curto, no último dia.' },
+      { name: 'interval_months', label: 'Repete', type: 'select', numeric: true, value: r ? r.interval_months : 1, options: INTERVALS },
+      { name: 'category_id', label: 'Categoria no quadro', type: 'select', numeric: true, value: r ? r.category_id : state.categories[0].id, options: state.categories.map((c) => [c.id, c.name]) },
+      { name: 'assignees', label: 'Responsáveis', type: 'checks', value: r ? r.assignees : [me.id], options: people.map((u) => [u.id, u.name]) },
+      { name: 'lead_days', label: 'Criar a tarefa', type: 'select', numeric: true, value: r ? r.lead_days : 10, options: [[5, '5 dias antes do vencimento'], [10, '10 dias antes do vencimento'], [15, '15 dias antes do vencimento'], [30, '30 dias antes do vencimento']] },
+      { name: 'remind', label: 'Lembretes por e-mail aos responsáveis', type: 'checks', value: r ? r.remind : [3, 0], options: REMINDERS },
+      { name: 'note', label: 'Observação', type: 'textarea', value: r && r.note },
+      r && { name: 'active', label: 'Ativa (desmarque para pausar)', type: 'checkbox', value: r.active },
+    ].filter(Boolean),
+    onSubmit: ({ amount, ...v }) => {
+      v.amount_cents = amount.trim() ? parseMoney(amount) : null;
+      return r ? api('PATCH', `/recurrences/${r.id}`, v) : api('POST', '/recurrences', v);
+    },
+    onDelete: r ? () => api('DELETE', `/recurrences/${r.id}`) : null,
+    deleteLabel: 'Excluir recorrência',
+  });
+}
+
+function recurrencesDialog() {
+  const edit = (r) => {
+    dlg.close();
+    recurrenceDialog(r);
+  };
+  const dlg = el(
+    'dialog',
+    { class: 'modal item' },
+    el(
+      'header',
+      { class: 'item-head' },
+      el('h2', null, 'Tarefas recorrentes'),
+      el('button', { class: 'btn primary', type: 'button', onclick: () => edit(null) }, '+ Nova'),
+      el('button', { class: 'icon', type: 'button', 'aria-label': 'Fechar', title: 'Fechar', onclick: () => dlg.close() }, '✕')
+    ),
+    el('p', { class: 'hint' }, 'Pagamentos e outras tarefas com data certa. Cada vencimento vira uma tarefa no quadro alguns dias antes.'),
+    state.recurrences.length === 0 && el('p', { class: 'hint' }, 'Nenhuma ainda. Comece pelo aluguel e pelo condomínio.'),
+    el(
+      'ul',
+      { class: 'mention-list' },
+      state.recurrences.map((r) => {
+        const cat = state.categories.find((c) => c.id === r.category_id);
+        return el(
+          'li',
+          null,
+          el(
+            'button',
+            { type: 'button', onclick: () => edit(r) },
+            el('strong', null, r.title, r.amount_cents ? ` · ${money(r.amount_cents)}` : ''),
+            el(
+              'span',
+              { class: 'excerpt' },
+              [
+                r.active ? (r.next_due ? `Próximo vencimento: ${r.next_due.split('-').reverse().join('/')}` : 'Sem próximo vencimento') : 'Pausada',
+                (INTERVALS.find(([n]) => n === r.interval_months) || [])[1].toLowerCase(),
+                cat && cat.name,
+                r.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'sem responsável',
+                r.remind.length ? `${r.remind.length} lembrete(s)` : 'sem lembrete',
+              ].filter(Boolean).join(' · ')
+            )
+          )
+        );
+      })
+    ),
+    el(
+      'div',
+      { class: 'mail-status' },
+      el(
+        'p',
+        { class: 'hint' },
+        state.mail_enabled
+          ? 'Envio de e-mail configurado: os lembretes saem a partir das 8h, para os responsáveis de cada tarefa.'
+          : 'O envio de e-mail ainda não está configurado no servidor. As tarefas são criadas normalmente, mas nenhum lembrete é enviado.'
+      ),
+      state.mail_enabled &&
+        me.is_admin &&
+        el(
+          'button',
+          {
+            class: 'btn',
+            type: 'button',
+            onclick: async (e) => {
+              const button = e.currentTarget;
+              button.disabled = true;
+              try {
+                const { to } = await api('POST', '/mail/test', {});
+                button.textContent = `Teste enviado para ${to}`;
+              } catch (ex) {
+                button.disabled = false;
+                button.textContent = 'Enviar e-mail de teste';
+                dlg.querySelector('.form-error').textContent = ex.message;
+              }
+            },
+          },
+          'Enviar e-mail de teste'
+        ),
+      el('p', { class: 'form-error', role: 'alert' })
+    )
+  );
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+// Pagamentos com vencimento à vista, na aba da conta corrente.
+function payables() {
+  const due = state.tasks.filter(owesPayment).sort((a, b) => (a.due_date || '9').localeCompare(b.due_date || '9'));
+  if (!due.length) return null;
+  return el(
+    'section',
+    { class: 'payables', 'aria-label': 'Pagamentos a fazer' },
+    el('h2', null, 'A pagar'),
+    el(
+      'ul',
+      null,
+      due.map((t) => {
+        const late = t.due_date && t.due_date < today();
+        return el(
+          'li',
+          { class: 'expense' },
+          el('span', { class: `exp-date${late ? ' overdue' : ''}` }, t.due_date ? fmtDate(t.due_date) : '—'),
+          el(
+            'div',
+            { class: 'exp-main' },
+            el('button', { class: 'card-title', type: 'button', onclick: () => taskView(t) }, t.title),
+            el('p', { class: 'exp-meta hint' }, late && el('span', { class: 'due overdue' }, 'Atrasado'), t.assignees.map((id) => userById(id) && el('span', { class: 'person' }, avatar(id), userById(id).name)))
+          ),
+          el('span', { class: 'exp-amount' }, money(t.amount_cents)),
+          el('button', { class: 'btn', type: 'button', onclick: () => payTask(t) }, 'Registrar pagamento')
+        );
+      })
+    )
+  );
+}
+
 // ---------- conta corrente dos sócios ----------
 
 const money = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -1950,14 +2138,17 @@ function parseMoney(input) {
 
 const canEditExpense = (e) => me.is_admin || (!e.settled_at && (e.created_by === me.id || e.paid_by === me.id));
 
-function expenseDialog(e) {
+// preset: lançamento que nasce de uma tarefa de pagamento ({ description, amount_cents, task_id }).
+function expenseDialog(e, preset) {
   const people = state.users.filter((u) => u.active || (e && e.paid_by === u.id));
+  const from = e || preset;
   formDialog({
-    title: e ? 'Editar gasto' : 'Lançar gasto',
+    title: e ? 'Editar gasto' : preset ? 'Registrar pagamento' : 'Lançar gasto',
+    submit: preset ? 'Registrar pagamento' : 'Salvar',
     fields: [
-      { name: 'description', label: 'O que foi', value: e && e.description, required: true, placeholder: 'Ex.: taxa da junta comercial' },
-      { name: 'amount', label: 'Valor (R$)', value: e ? (e.amount_cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '', required: true, placeholder: '0,00', inputMode: 'decimal' },
-      { name: 'date', label: 'Data do gasto', type: 'date', value: e ? e.date : today(), required: true },
+      { name: 'description', label: 'O que foi', value: from && from.description, required: true, placeholder: 'Ex.: taxa da junta comercial' },
+      { name: 'amount', label: preset ? 'Valor pago (R$)' : 'Valor (R$)', value: from && from.amount_cents ? (from.amount_cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '', required: true, placeholder: '0,00', inputMode: 'decimal' },
+      { name: 'date', label: preset ? 'Data do pagamento' : 'Data do gasto', type: 'date', value: e ? e.date : today(), required: true },
       { name: 'paid_by', label: 'Quem pagou', type: 'select', numeric: true, value: e ? e.paid_by : me.id, options: people.map((u) => [u.id, u.name]) },
       { name: 'note', label: 'Observação', type: 'textarea', value: e && e.note },
       { name: 'files', label: 'Comprovantes', type: 'files', any: true, hint: 'Nota, recibo, comprovante de pagamento. Escolha arquivos ou arraste para esta janela.' },
@@ -1965,7 +2156,7 @@ function expenseDialog(e) {
     ].filter(Boolean),
     onSubmit: async ({ files, amount, ...v }, say) => {
       v.amount_cents = parseMoney(amount);
-      const id = e ? e.id : (await api('POST', '/expenses', v)).id;
+      const id = e ? e.id : (await api('POST', '/expenses', preset ? { ...v, task_id: preset.task_id } : v)).id;
       if (e) await api('PATCH', `/expenses/${id}`, v);
       e = e || { id }; // se o anexo falhar, salvar de novo não duplica o lançamento
       // Cada arquivo só sai da fila depois que subiu; se um falhar, salvar de novo retoma daqui.
@@ -2128,6 +2319,7 @@ function ledgerView() {
       ),
       el('div', { class: 'balance total' }, el('span', null, 'Total em aberto'), el('strong', null, money(total)), el('span', { class: 'hint' }, `${open.length} gasto(s)`))
     ),
+    payables(),
     shown.length === 0
       ? el('p', { class: 'hint empty' }, 'Nenhum gasto em aberto. Lance aqui o que cada sócio pagou do próprio bolso nesta fase, com o comprovante, para o acerto na hora dos aportes.')
       : el('ul', { class: 'expenses' }, shown.map(expenseRow))

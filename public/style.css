@@ -564,6 +564,16 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
 .top nav { overflow-x: auto; scrollbar-width: none; }
 .tab { white-space: nowrap; flex: none; }
 
+/* ---------- tarefas recorrentes ---------- */
+
+.pay-info { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); font-size: 14px; }
+.mail-status { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; border-top: 1px solid var(--line); padding-top: 10px; }
+.payables { margin: 14px 16px 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.payables h2 { font-size: 17px; padding: 12px 12px 4px; }
+.payables .expense { align-items: center; flex-wrap: wrap; }
+.payables .expense:first-child { border-top: 1px solid var(--line); }
+.exp-date.overdue { color: var(--danger); font-weight: 600; }
+
 /* ---------- conta corrente ---------- */
 
 main.ledger { max-width: 980px; width: 100%; }
