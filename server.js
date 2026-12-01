@@ -527,6 +527,47 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       if (!taskCols.includes(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} INTEGER`);
     }
   }
+  // Pagamentos mês a mês: cada tarefa gerada por uma recorrência é o pagamento de um mês, com
+  // boleto e comprovante próprios. Quando a empresa paga, o valor fica na tarefa (não há gasto de sócio).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS payment_files (
+      id INTEGER PRIMARY KEY,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL,
+      filename TEXT NOT NULL UNIQUE,
+      size INTEGER NOT NULL,
+      uploaded_by INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    for (const [col, type] of [['occurrence_date', 'TEXT'], ['paid_company', 'INTEGER NOT NULL DEFAULT 0'], ['paid_amount_cents', 'INTEGER'], ['paid_date', 'TEXT']]) {
+      if (!taskCols.includes(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${type}`);
+    }
+    if (!db.prepare('PRAGMA table_info(recurrences)').all().some((c) => c.name === 'has_boleto')) {
+      db.exec('ALTER TABLE recurrences ADD COLUMN has_boleto INTEGER NOT NULL DEFAULT 1');
+    }
+    // Adapta o que já foi lançado no modelo anterior (roda a cada partida; só age no que falta):
+    // 1) cada tarefa recorrente passa a saber de qual vencimento ela é;
+    db.exec(`UPDATE tasks SET occurrence_date = COALESCE((SELECT due_date FROM recurrence_runs r WHERE r.task_id = tasks.id), due_date)
+             WHERE recurrence_id IS NOT NULL AND occurrence_date IS NULL`);
+    // 2) comprovantes anexados ao gasto de um pagamento recorrente passam a ser o comprovante daquele mês.
+    const legacy = db.prepare(
+      `SELECT f.id, f.name, f.filename, f.size, f.uploaded_by, f.created_at, t.id AS task_id
+       FROM expense_files f JOIN tasks t ON t.expense_id = f.expense_id WHERE t.recurrence_id IS NOT NULL`
+    ).all();
+    if (legacy.length) {
+      db.exec('BEGIN IMMEDIATE');
+      for (const f of legacy) {
+        db.prepare("INSERT INTO payment_files (task_id, kind, name, filename, size, uploaded_by, created_at) VALUES (?, 'comprovante', ?, ?, ?, ?, ?)").run(f.task_id, f.name, f.filename, f.size, f.uploaded_by, f.created_at);
+        db.prepare('DELETE FROM expense_files WHERE id = ?').run(f.id);
+      }
+      db.exec('COMMIT');
+      console.log(`Migração: ${legacy.length} comprovante(s) movido(s) para os pagamentos mensais.`);
+    }
+  }
 
   // Migração: Instagram das casas da pesquisa de cardápios.
   if (!db.prepare('PRAGMA table_info(market_houses)').all().some((c) => c.name === 'instagram')) {
@@ -923,6 +964,11 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     for (const r of q('SELECT image_id, emoji, user_id FROM image_reactions ORDER BY rowid').all()) {
       ((reactions[r.image_id] ||= {})[r.emoji] ||= []).push(r.user_id);
     }
+    const docs = new Map();
+    for (const f of q('SELECT id, task_id, kind, name, size, uploaded_by FROM payment_files ORDER BY id').all()) {
+      if (!docs.has(f.task_id)) docs.set(f.task_id, []);
+      docs.get(f.task_id).push({ id: f.id, kind: f.kind, name: f.name, size: f.size, uploaded_by: f.uploaded_by });
+    }
     const recAssignees = new Map();
     for (const r of q('SELECT recurrence_id, user_id FROM recurrence_assignees ORDER BY user_id').all()) {
       if (!recAssignees.has(r.recurrence_id)) recAssignees.set(r.recurrence_id, []);
@@ -930,9 +976,9 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     }
     res.json({
       mail_enabled: !!mailer,
-      recurrences: q('SELECT id, title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active FROM recurrences ORDER BY title COLLATE NOCASE')
+      recurrences: q('SELECT id, title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto FROM recurrences ORDER BY title COLLATE NOCASE')
         .all()
-        .map((r) => ({ ...r, active: !!r.active, remind: r.remind ? r.remind.split(',').map(Number) : [], assignees: recAssignees.get(r.id) || [], next_due: nextDue(r) })),
+        .map((r) => ({ ...r, active: !!r.active, has_boleto: !!r.has_boleto, remind: r.remind ? r.remind.split(',').map(Number) : [], assignees: recAssignees.get(r.id) || [], next_due: nextDue(r) })),
       activity_unread: q('SELECT COUNT(*) AS n FROM activity WHERE id > ? AND user_id <> ?').get(req.user.activity_seen, req.user.id).n,
       reactions,
       mentions: q(
@@ -943,11 +989,12 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       users: q('SELECT id, name, active FROM users ORDER BY name COLLATE NOCASE').all(),
       categories: q('SELECT id, name, color FROM categories ORDER BY position, id').all(),
       tasks: q(
-        `SELECT id, category_id, title, description, status, due_date, created_by, recurrence_id, amount_cents, expense_id
+        `SELECT id, category_id, title, description, status, due_date, created_by, recurrence_id, amount_cents, expense_id,
+                occurrence_date, paid_company, paid_amount_cents, paid_date
          FROM tasks ORDER BY position, id`
       )
         .all()
-        .map((t) => ({ ...t, assignees: assignees.get(t.id) || [], depends_on: deps.get(t.id) || [], comments: counts.get(`task:${t.id}`) || 0 })),
+        .map((t) => ({ ...t, paid_company: !!t.paid_company, docs: docs.get(t.id) || [], assignees: assignees.get(t.id) || [], depends_on: deps.get(t.id) || [], comments: counts.get(`task:${t.id}`) || 0 })),
       themes: q('SELECT id, name FROM themes ORDER BY position, id').all(),
       folders: q('SELECT id, name FROM folders ORDER BY position, id').all(),
       expenses: q('SELECT id, date, description, amount_cents, paid_by, note, settled_at, created_by FROM expenses ORDER BY date DESC, id DESC')
@@ -1201,6 +1248,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const gone = q('SELECT title FROM tasks WHERE id = ?').get(intId(req.params.id));
     if (gone) log(req, 'excluiu a tarefa', 'tasks', null, gone.title);
     deleteComments('task', intId(req.params.id));
+    q('SELECT filename FROM payment_files WHERE task_id = ?').all(intId(req.params.id)).forEach((f) => fs.rm(path.join(filesDir, f.filename), { force: true }, () => {}));
     q('DELETE FROM tasks WHERE id = ?').run(intId(req.params.id));
     res.json({ ok: true });
   });
@@ -1462,6 +1510,31 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   const MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
   const brDate = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
 
+  function createOccurrence(rec, due) {
+    return tx(() => {
+      const label = rec.interval_months >= 12 ? due.slice(0, 4) : `${MONTHS[Number(due.slice(5, 7)) - 1]}/${due.slice(0, 4)}`;
+      const taskId = Number(
+        q('INSERT INTO tasks (category_id, title, description, status, due_date, created_by, recurrence_id, amount_cents, occurrence_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          rec.category_id,
+          `${rec.title} — ${label}`,
+          rec.note,
+          'todo',
+          due,
+          rec.created_by,
+          rec.id,
+          rec.amount_cents,
+          due
+        ).lastInsertRowid
+      );
+      for (const a of q('SELECT user_id FROM recurrence_assignees WHERE recurrence_id = ?').all(rec.id)) {
+        q('INSERT INTO task_assignees (task_id, user_id) VALUES (?, ?)').run(taskId, a.user_id);
+      }
+      placeTask(taskId, rec.category_id, null);
+      q('INSERT INTO recurrence_runs (recurrence_id, due_date, task_id) VALUES (?, ?, ?)').run(rec.id, due, taskId);
+      return taskId;
+    });
+  }
+
   // Cria as tarefas dos vencimentos que entram na janela de antecedência. Cada vencimento
   // gera tarefa uma única vez: se alguém excluir a tarefa, ela não volta.
   function generateTasks(today) {
@@ -1474,26 +1547,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
         const due = occurrence(rec, k);
         if (due > until) break;
         if (due < since || q('SELECT 1 FROM recurrence_runs WHERE recurrence_id = ? AND due_date = ?').get(rec.id, due)) continue;
-        tx(() => {
-          const label = rec.interval_months >= 12 ? due.slice(0, 4) : `${MONTHS[Number(due.slice(5, 7)) - 1]}/${due.slice(0, 4)}`;
-          const taskId = Number(
-            q('INSERT INTO tasks (category_id, title, description, status, due_date, created_by, recurrence_id, amount_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-              rec.category_id,
-              `${rec.title} — ${label}`,
-              rec.note,
-              'todo',
-              due,
-              rec.created_by,
-              rec.id,
-              rec.amount_cents
-            ).lastInsertRowid
-          );
-          for (const a of q('SELECT user_id FROM recurrence_assignees WHERE recurrence_id = ?').all(rec.id)) {
-            q('INSERT INTO task_assignees (task_id, user_id) VALUES (?, ?)').run(taskId, a.user_id);
-          }
-          placeTask(taskId, rec.category_id, null);
-          q('INSERT INTO recurrence_runs (recurrence_id, due_date, task_id) VALUES (?, ?, ?)').run(rec.id, due, taskId);
-        });
+        createOccurrence(rec, due);
         created += 1;
       }
     }
@@ -1501,46 +1555,63 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     return created;
   }
 
-  // Um lembrete por tarefa e por marco (7, 3, 1 dia antes, no dia, atrasado). Se vários marcos
-  // já passaram (tarefa criada em cima da hora, servidor fora do ar), só o mais recente é enviado.
+  // Lembretes seguem a situação do mês. Antes do pagamento: um por marco (7, 3, 1 dia antes, no dia,
+  // atrasado), dizendo se o boleto ainda falta; se vários marcos já passaram, só o mais recente sai.
+  // Depois do pagamento: um único pedido de comprovante, se ele não foi anexado.
+  const RECEIPT_REMINDER = 99;
   async function sendReminders(today) {
     if (!mailer) return 0;
     let sent = 0;
-    const tasks = q(
-      `SELECT t.id, t.title, t.due_date, t.amount_cents, r.remind FROM tasks t JOIN recurrences r ON r.id = t.recurrence_id
-       WHERE t.status <> 'done' AND t.due_date IS NOT NULL AND r.remind <> ''`
-    ).all();
-    for (const t of tasks) {
-      const left = daysBetween(today, t.due_date);
-      const reached = t.remind.split(',').map(Number).filter((o) => left <= o);
-      if (!reached.length) continue;
-      const offset = Math.min(...reached);
-      if (left < -7 && offset === -1) continue; // muito antigo: não ressuscita aviso de atraso
-      if (q('SELECT 1 FROM reminders_sent WHERE task_id = ? AND offset_days = ?').get(t.id, offset)) continue;
-      let people = q('SELECT u.name, u.email FROM task_assignees a JOIN users u ON u.id = a.user_id WHERE a.task_id = ? AND u.active = 1').all(t.id);
-      if (!people.length) people = q('SELECT name, email FROM users WHERE active = 1').all();
-      const when = left < 0 ? `está atrasado (venceu em ${brDate(t.due_date)})` : left === 0 ? `vence hoje (${brDate(t.due_date)})` : `vence em ${left} ${left === 1 ? 'dia' : 'dias'} (${brDate(t.due_date)})`;
-      const link = (appOrigin || lastOrigin) ? `${appOrigin || lastOrigin}/#tarefas` : '';
+    const link = appOrigin || lastOrigin ? `${appOrigin || lastOrigin}/#pagamentos` : '';
+    const everyone = () => q('SELECT name, email FROM users WHERE active = 1').all();
+    const send = async (t, offsets, people, subject, lines) => {
       try {
-        await mailer({
-          to: people.map((u) => u.email),
-          subject: `${t.title} ${when}`,
-          text: [
-            `${t.title} ${when}.`,
-            t.amount_cents ? `Valor previsto: ${money(t.amount_cents)}.` : '',
-            `Responsáveis: ${people.map((u) => u.name).join(', ')}.`,
-            '',
-            'Depois de pagar, registre o pagamento na tarefa: o valor entra na conta corrente em nome de quem pagou.',
-            link,
-            '',
-            '— Obsoleta',
-          ].filter((line, i, all) => line || all[i - 1]).join('\n'),
-        });
-        for (const o of reached) q('INSERT OR IGNORE INTO reminders_sent (task_id, offset_days) VALUES (?, ?)').run(t.id, o);
+        await mailer({ to: people.map((u) => u.email), subject, text: [...lines, '', link, '', '— Obsoleta'].filter((line, i, all) => line || all[i - 1]).join('\n') });
+        for (const o of offsets) q('INSERT OR IGNORE INTO reminders_sent (task_id, offset_days) VALUES (?, ?)').run(t.id, o);
         sent += 1;
       } catch (e) {
         console.warn(`Lembrete por e-mail falhou (${t.title}): ${e.message}`);
       }
+    };
+    const tasks = q(
+      `SELECT t.id, t.title, t.status, t.due_date, t.amount_cents, t.expense_id, t.paid_company, t.paid_date, r.remind, r.has_boleto
+       FROM tasks t JOIN recurrences r ON r.id = t.recurrence_id WHERE t.due_date IS NOT NULL AND r.remind <> ''`
+    ).all();
+    for (const t of tasks) {
+      const has = (kind) => !!q('SELECT 1 FROM payment_files WHERE task_id = ? AND kind = ? LIMIT 1').get(t.id, kind);
+      let assignees = q('SELECT u.name, u.email FROM task_assignees a JOIN users u ON u.id = a.user_id WHERE a.task_id = ? AND u.active = 1').all(t.id);
+      if (!assignees.length) assignees = everyone();
+
+      if (t.status === 'done') {
+        const expense = t.expense_id && q('SELECT date, paid_by FROM expenses WHERE id = ?').get(t.expense_id);
+        const paidOn = expense ? expense.date : t.paid_company ? t.paid_date : null;
+        if (!paidOn || paidOn >= today || daysBetween(paidOn, today) > 30 || has('comprovante')) continue;
+        if (q('SELECT 1 FROM reminders_sent WHERE task_id = ? AND offset_days = ?').get(t.id, RECEIPT_REMINDER)) continue;
+        const payer = expense && q('SELECT name, email FROM users WHERE id = ? AND active = 1').get(expense.paid_by);
+        await send(t, [RECEIPT_REMINDER], payer ? [payer] : assignees, `${t.title}: falta anexar o comprovante`, [
+          `${t.title} consta como pago em ${brDate(paidOn)}, mas o comprovante ainda não foi anexado.`,
+          'Anexe em Financeiro → Pagamentos, no mês correspondente.',
+        ]);
+        continue;
+      }
+
+      const left = daysBetween(today, t.due_date);
+      const reached = t.remind.split(',').map(Number).filter((o) => left <= o);
+      if (!reached.length) continue;
+      const offset = Math.min(...reached);
+      if (left < -7) continue; // vencido há mais de uma semana (mês antigo aberto agora, por exemplo): não ressuscita avisos
+      if (q('SELECT 1 FROM reminders_sent WHERE task_id = ? AND offset_days = ?').get(t.id, offset)) continue;
+      const missingBoleto = !!t.has_boleto && !has('boleto');
+      const when = left < 0 ? `está atrasado (venceu em ${brDate(t.due_date)})` : left === 0 ? `vence hoje (${brDate(t.due_date)})` : `vence em ${left} ${left === 1 ? 'dia' : 'dias'} (${brDate(t.due_date)})`;
+      // Atraso é assunto de todos; os outros lembretes vão só para os responsáveis.
+      await send(t, reached, left < 0 ? everyone() : assignees, `${t.title} ${when}${missingBoleto && left >= 0 ? ' — falta o boleto' : ''}`, [
+        `${t.title} ${when}.`,
+        t.amount_cents ? `Valor previsto: ${money(t.amount_cents)}.` : '',
+        missingBoleto ? 'O boleto deste mês ainda não foi anexado.' : '',
+        `Responsáveis: ${assignees.map((u) => u.name).join(', ')}.`,
+        '',
+        'Em Financeiro → Pagamentos: anexe o boleto, registre o pagamento em nome de quem pagou e anexe o comprovante.',
+      ]);
     }
     return sent;
   }
@@ -1579,6 +1650,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       remind,
       note: 'note' in b ? text(b.note, 'Observação', 2000) : current ? current.note : '',
       active: 'active' in b ? (b.active ? 1 : 0) : current ? current.active : 1,
+      hasBoleto: 'has_boleto' in b ? (b.has_boleto ? 1 : 0) : current ? current.has_boleto : 1,
     };
   }
   function setRecurrenceAssignees(id, list) {
@@ -1595,8 +1667,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!f.title) bad('Nome é obrigatório.');
     const id = tx(() => {
       const newId = Number(
-        q('INSERT INTO recurrences (title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-          f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, req.user.id
+        q('INSERT INTO recurrences (title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, req.user.id
         ).lastInsertRowid
       );
       if ('assignees' in req.body) setRecurrenceAssignees(newId, req.body.assignees);
@@ -1613,8 +1685,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!cur) throw new HttpError(404, 'Tarefa recorrente não encontrada.');
     const f = recurrenceFields(req.body, cur);
     tx(() => {
-      q('UPDATE recurrences SET title = ?, amount_cents = ?, category_id = ?, first_due = ?, interval_months = ?, lead_days = ?, remind = ?, note = ?, active = ? WHERE id = ?').run(
-        f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, id
+      q('UPDATE recurrences SET title = ?, amount_cents = ?, category_id = ?, first_due = ?, interval_months = ?, lead_days = ?, remind = ?, note = ?, active = ?, has_boleto = ? WHERE id = ?').run(
+        f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, id
       );
       if ('assignees' in req.body) setRecurrenceAssignees(id, req.body.assignees);
       if (f.amount !== cur.amount_cents) log(req, 'mudou o valor da tarefa recorrente', 'recurrences', id, f.title, `De ${cur.amount_cents ? money(cur.amount_cents) : 'sem valor'} para ${f.amount ? money(f.amount) : 'sem valor'}`);
@@ -1631,6 +1703,96 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       q('UPDATE tasks SET recurrence_id = NULL WHERE recurrence_id = ?').run(id);
       q('DELETE FROM recurrences WHERE id = ?').run(id);
       log(req, 'excluiu a tarefa recorrente', 'recurrences', null, cur.title);
+    }
+    res.json({ ok: true });
+  });
+
+  // Abre antes da hora o pagamento de um vencimento futuro (o boleto chegou cedo, por exemplo).
+  api.post('/recurrences/:id/open', (req, res) => {
+    const rec = q('SELECT * FROM recurrences WHERE id = ?').get(intId(req.params.id));
+    if (!rec) throw new HttpError(404, 'Tarefa recorrente não encontrada.');
+    const due = dueDate(req.body.due);
+    let valid = false;
+    for (let k = 0; k < 2000 && !valid; k++) {
+      const d = occurrence(rec, k);
+      if (d === due) valid = true;
+      if (d > due) break;
+    }
+    if (!valid) bad('Essa data não é um vencimento desta recorrência.');
+    const run = q('SELECT task_id FROM recurrence_runs WHERE recurrence_id = ? AND due_date = ?').get(rec.id, due);
+    if (run && q('SELECT 1 FROM tasks WHERE id = ?').get(run.task_id)) bad('Esse vencimento já foi aberto.');
+    if (!q('SELECT id FROM categories WHERE id = ?').get(rec.category_id)) bad('A categoria desta recorrência não existe mais.');
+    // Vencimento cuja tarefa foi excluída pode ser reaberto de propósito.
+    q('DELETE FROM recurrence_runs WHERE recurrence_id = ? AND due_date = ?').run(rec.id, due);
+    const taskId = createOccurrence(rec, due);
+    broadcast();
+    res.status(201).json({ id: taskId });
+  });
+
+  // ---------- pagamentos mensais: valor e vencimento do mês, documentos, pagamento pela empresa ----------
+
+  function paymentTask(id) {
+    const t = q('SELECT * FROM tasks WHERE id = ? AND recurrence_id IS NOT NULL').get(intId(id));
+    if (!t) throw new HttpError(404, 'Pagamento não encontrado.');
+    return t;
+  }
+
+  api.patch('/payments/:id', (req, res) => {
+    const t = paymentTask(req.params.id);
+    const b = req.body;
+    tx(() => {
+      if ('amount_cents' in b) {
+        if (b.amount_cents !== null && (!Number.isSafeInteger(b.amount_cents) || b.amount_cents <= 0 || b.amount_cents > 1e11)) bad('Valor inválido.');
+        q('UPDATE tasks SET amount_cents = ? WHERE id = ?').run(b.amount_cents, t.id);
+        if (b.amount_cents !== t.amount_cents) log(req, 'ajustou o valor do pagamento', 'payments', t.id, t.title, `De ${t.amount_cents ? money(t.amount_cents) : 'sem valor'} para ${b.amount_cents ? money(b.amount_cents) : 'sem valor'}`);
+      }
+      if ('due_date' in b) {
+        const due = dueDate(b.due_date);
+        if (!due) bad('Informe o vencimento.');
+        if (due !== t.due_date) {
+          q('UPDATE tasks SET due_date = ? WHERE id = ?').run(due, t.id);
+          q('DELETE FROM reminders_sent WHERE task_id = ? AND offset_days <> ?').run(t.id, RECEIPT_REMINDER); // novo vencimento, novos lembretes
+          log(req, 'mudou o vencimento do pagamento', 'payments', t.id, t.title, `Para ${brDate(due)}`);
+        }
+      }
+      if ('paid_company' in b) {
+        if (b.paid_company) {
+          if (t.expense_id) bad('Este pagamento já está lançado na conta corrente de um sócio.');
+          if (!Number.isSafeInteger(b.paid_amount_cents) || b.paid_amount_cents <= 0 || b.paid_amount_cents > 1e11) bad('Valor inválido.');
+          const date = dueDate(b.paid_date) || localNow().date;
+          q("UPDATE tasks SET paid_company = 1, paid_amount_cents = ?, paid_date = ?, status = 'done', updated_at = datetime('now') WHERE id = ?").run(b.paid_amount_cents, date, t.id);
+          log(req, 'registrou o pagamento pela conta da empresa', 'payments', t.id, t.title, money(b.paid_amount_cents));
+        } else if (t.paid_company) {
+          q("UPDATE tasks SET paid_company = 0, paid_amount_cents = NULL, paid_date = NULL, status = 'todo' WHERE id = ?").run(t.id);
+          log(req, 'desfez o pagamento', 'payments', t.id, t.title);
+        }
+      }
+    });
+    res.json({ ok: true });
+  });
+
+  api.post('/payments/:id/files', async (req, res) => {
+    const t = paymentTask(req.params.id);
+    const kind = req.query.kind;
+    if (kind !== 'boleto' && kind !== 'comprovante') bad('Tipo de documento inválido.');
+    if (q('SELECT COUNT(*) AS n FROM payment_files WHERE task_id = ? AND kind = ?').get(t.id, kind).n >= 20) bad('Limite de 20 arquivos por tipo de documento.');
+    const { name, stored, size } = await receiveUpload(req);
+    const r = q('INSERT INTO payment_files (task_id, kind, name, filename, size, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)').run(t.id, kind, name, stored, size, req.user.id);
+    log(req, kind === 'boleto' ? 'anexou o boleto de' : 'anexou o comprovante de', 'payments', t.id, t.title);
+    res.status(201).json({ id: Number(r.lastInsertRowid) });
+  });
+
+  api.get('/payment-files/:id', (req, res) => {
+    sendStored(req, res, q('SELECT name, filename FROM payment_files WHERE id = ?').get(intId(req.params.id)));
+  });
+
+  api.delete('/payment-files/:id', (req, res) => {
+    const id = intId(req.params.id);
+    const f = q('SELECT filename, uploaded_by FROM payment_files WHERE id = ?').get(id);
+    if (f) {
+      if (f.uploaded_by !== req.user.id && !req.user.is_admin) throw new HttpError(403, 'Só quem anexou ou um admin pode remover o documento.');
+      q('DELETE FROM payment_files WHERE id = ?').run(id);
+      fs.rm(path.join(filesDir, f.filename), { force: true }, () => {});
     }
     res.json({ ok: true });
   });
@@ -1733,7 +1895,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const e = editableExpense(req, req.params.id);
     const files = q('SELECT filename FROM expense_files WHERE expense_id = ?').all(e.id);
     log(req, 'excluiu o gasto', 'expenses', null, e.description, `${money(e.amount_cents)} · pago por ${userName(e.paid_by)}`);
-    q('UPDATE tasks SET expense_id = NULL WHERE expense_id = ?').run(e.id);
+    // Excluir o gasto de um pagamento mensal desfaz o pagamento: o mês volta a constar como a pagar.
+    q("UPDATE tasks SET expense_id = NULL, status = CASE WHEN recurrence_id IS NULL THEN status ELSE 'todo' END WHERE expense_id = ?").run(e.id);
     q('DELETE FROM expenses WHERE id = ?').run(e.id);
     files.forEach((f) => fs.rm(path.join(filesDir, f.filename), { force: true }, () => {}));
     res.json({ ok: true });

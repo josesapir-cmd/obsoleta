@@ -687,12 +687,14 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     assert.equal((await app.locals.tick(at('2030-02-01'))).reminded, 1);
     assert.equal((await app.locals.tick(at('2030-02-02'))).reminded, 0);
     assert.deepEqual(mails.map((m) => m.subject), [
-      'Aluguel — jan/2030 vence em 3 dias (31/01)',
-      'Aluguel — jan/2030 vence hoje (31/01)',
+      'Aluguel — jan/2030 vence em 3 dias (31/01) — falta o boleto',
+      'Aluguel — jan/2030 vence hoje (31/01) — falta o boleto',
       'Aluguel — jan/2030 está atrasado (venceu em 31/01)',
     ]);
     assert.deepEqual(mails[0].to, ['beto@example.com']);
+    assert.deepEqual(mails[2].to.sort(), ['ana@example.com', 'beto@example.com']); // atraso vai para todos
     assert.match(mails[0].text, /Valor previsto: R\$ 4\.500,00/);
+    assert.match(mails[0].text, /boleto deste mês ainda não foi anexado/);
 
     // registrar o pagamento: lança na conta corrente em nome de quem pagou e conclui a tarefa
     const exp = (await call('POST', '/expenses', { date: '2030-02-02', description: 'Aluguel — jan/2030', amount_cents: 450000, paid_by: beto, task_id: jan.id })).body.id;
@@ -700,7 +702,11 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     assert.deepEqual([s.tasks[0].status, s.tasks[0].expense_id], ['done', exp]);
     assert.equal(s.expenses[0].paid_by, beto);
     mails.length = 0;
-    assert.equal((await app.locals.tick(at('2030-02-03'))).reminded, 0); // tarefa paga não lembra mais
+    assert.equal((await app.locals.tick(at('2030-02-02'))).reminded, 0); // no dia do pagamento ainda não cobra
+    assert.equal((await app.locals.tick(at('2030-02-03'))).reminded, 1); // pago sem comprovante: um pedido, a quem pagou
+    assert.deepEqual([mails[0].subject, mails[0].to], ['Aluguel — jan/2030: falta anexar o comprovante', ['beto@example.com']]);
+    assert.equal((await app.locals.tick(at('2030-02-04'))).reminded, 0); // e só um
+    mails.length = 0;
 
     // fevereiro: gerada 10 dias antes do dia 28
     assert.equal((await app.locals.tick(at('2030-02-17'))).created, 0);
@@ -710,9 +716,10 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     assert.equal(fev.title, 'Aluguel — fev/2030');
 
     // tarefa criada em cima da hora: sai só o lembrete mais recente, não um de cada marco
-    await call('PATCH', `/recurrences/${rec}`, { remind: [7, 3, 1, 0] });
+    await call('PATCH', `/recurrences/${rec}`, { remind: [7, 3, 1, 0], has_boleto: false });
+    assert.equal((await state()).recurrences[0].has_boleto, false);
     assert.equal((await app.locals.tick(at('2030-02-28'))).reminded, 1);
-    assert.deepEqual(mails.map((m) => m.subject), ['Aluguel — fev/2030 vence hoje (28/02)']);
+    assert.deepEqual(mails.map((m) => m.subject), ['Aluguel — fev/2030 vence hoje (28/02)']); // sem boleto, não reclama dele
 
     // excluir a tarefa gerada não a faz voltar; pausar e excluir a recorrência
     await call('DELETE', `/tasks/${fev.id}`);
@@ -724,14 +731,184 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     assert.equal((await call('DELETE', `/recurrences/${rec}`)).status, 200);
     assert.equal((await state()).tasks[0].recurrence_id, null);
 
-    // excluir o gasto desfaz a ligação com a tarefa
+    // excluir o gasto desfaz a ligação com a tarefa (que já não é de recorrência: o status fica)
     await call('DELETE', `/expenses/${exp}`);
-    assert.equal((await state()).tasks[0].expense_id, null);
+    assert.deepEqual([(await state()).tasks[0].expense_id, (await state()).tasks[0].status], [null, 'done']);
 
     // e-mail de teste
     assert.deepEqual((await call('POST', '/mail/test', {})).body, { to: 'ana@example.com' });
   } finally {
     srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pagamentos mensais: boleto, pagamento (sócio ou empresa), comprovante e abertura antecipada', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-pag-'));
+  const mails = [];
+  const app = createApp({
+    dbPath: ':memory:',
+    uploadDir: path.join(dir, 'u'),
+    filesDir: path.join(dir, 'f'),
+    admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' },
+    mailer: async (m) => mails.push(m),
+  });
+  const srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}/api`;
+  const session = () => {
+    let cookie = '';
+    const call = async (method, p, body) => {
+      const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie }, body: body ? JSON.stringify(body) : undefined });
+      const set = res.headers.get('set-cookie');
+      if (set) cookie = set.split(';')[0];
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+    call.up = (p, name, body) => fetch(url + p, { method: 'POST', headers: { 'X-Requested-With': 'obsoleta', 'X-File-Name': encodeURIComponent(name), cookie }, body });
+    call.get = (p) => fetch(url + p, { headers: { cookie } });
+    return call;
+  };
+  const stored = () => fs.readdirSync(path.join(dir, 'f')).length;
+  const at = (iso) => new Date(`${iso}T15:00:00Z`);
+  try {
+    const ana = session();
+    await ana('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const betoId = (await ana('POST', '/users', { name: 'Beto', email: 'beto@example.com', password: 'senha-do-beto-123' })).body.id;
+    const beto = session();
+    await beto('POST', '/login', { email: 'beto@example.com', password: 'senha-do-beto-123' });
+    const cat = (await ana('POST', '/categories', { name: 'Pagamentos' })).body.id;
+    const rec = (await ana('POST', '/recurrences', { title: 'Condomínio', category_id: cat, first_due: '2030-01-10', amount_cents: 80000, assignees: [betoId], lead_days: 10, remind: [3, 0, -1] })).body.id;
+    const state = async () => (await ana('GET', '/state')).body;
+    assert.equal((await state()).recurrences[0].has_boleto, true);
+
+    // abrir um mês antes da hora: só vencimentos de verdade, e só uma vez
+    assert.equal((await ana('POST', `/recurrences/${rec}/open`, { due: '2030-03-11' })).status, 400);
+    assert.equal((await ana('POST', `/recurrences/${rec}/open`, { due: '2029-12-10' })).status, 400);
+    const mar = (await beto('POST', `/recurrences/${rec}/open`, { due: '2030-03-10' })).body.id;
+    assert.equal((await ana('POST', `/recurrences/${rec}/open`, { due: '2030-03-10' })).status, 400);
+    await app.locals.tick(at('2030-01-02'));
+    let s = await state();
+    const jan = s.tasks.find((t) => t.occurrence_date === '2030-01-10');
+    assert.deepEqual([jan.title, jan.docs, jan.paid_company], ['Condomínio — jan/2030', [], false]);
+    assert.equal(s.tasks.find((t) => t.id === mar).occurrence_date, '2030-03-10');
+    await app.locals.tick(at('2030-03-05')); // março já aberto não é gerado de novo
+    assert.equal((await state()).tasks.filter((t) => t.occurrence_date === '2030-03-10').length, 1);
+
+    // documentos do mês: qualquer sócio anexa; tipo é obrigatório; só quem anexou ou admin remove
+    assert.equal((await beto.up(`/payments/${jan.id}/files?kind=recibo`, 'x.pdf', Buffer.from('%PDF'))).status, 400);
+    assert.equal((await beto.up('/payments/99999/files?kind=boleto', 'x.pdf', Buffer.from('%PDF'))).status, 404);
+    const solta = (await ana('POST', '/tasks', { category_id: cat, title: 'Tarefa comum' })).body.id;
+    assert.equal((await beto.up(`/payments/${solta}/files?kind=boleto`, 'x.pdf', Buffer.from('%PDF'))).status, 404); // só pagamentos de recorrência
+    const boleto = (await (await ana.up(`/payments/${jan.id}/files?kind=boleto`, 'boleto jan.pdf', Buffer.from('%PDF boleto'))).json()).id;
+    s = await state();
+    assert.deepEqual(s.tasks.find((t) => t.id === jan.id).docs.map((d) => [d.kind, d.name]), [['boleto', 'boleto jan.pdf']]);
+    const got = await beto.get(`/payment-files/${boleto}`);
+    assert.equal(await got.text(), '%PDF boleto');
+    assert.match(got.headers.get('content-disposition'), /^inline/);
+    assert.equal((await fetch(`${url}/payment-files/${boleto}`)).status, 401);
+    assert.equal((await beto('DELETE', `/payment-files/${boleto}`)).status, 403);
+
+    // com o boleto anexado, o lembrete não reclama mais dele
+    await app.locals.tick(at('2030-01-07'));
+    assert.deepEqual(mails.map((m) => m.subject), ['Condomínio — jan/2030 vence em 3 dias (10/01)']);
+
+    // valor e vencimento do mês são ajustáveis; mudar o vencimento reabre os lembretes
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { amount_cents: -5 })).status, 400);
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { due_date: '' })).status, 400);
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { amount_cents: 83250, due_date: '2030-01-15' })).status, 200);
+    s = await state();
+    const j2 = s.tasks.find((t) => t.id === jan.id);
+    assert.deepEqual([j2.amount_cents, j2.due_date, j2.occurrence_date], [83250, '2030-01-15', '2030-01-10']); // o mês de referência não muda
+    assert.equal(s.recurrences[0].amount_cents, 80000); // o valor padrão da recorrência fica como estava
+    mails.length = 0;
+    await app.locals.tick(at('2030-01-12'));
+    assert.deepEqual(mails.map((m) => m.subject), ['Condomínio — jan/2030 vence em 3 dias (15/01)']);
+
+    // pago pela conta da empresa: conclui o mês sem lançar nada na conta corrente dos sócios
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { paid_company: true })).status, 400);
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { paid_company: true, paid_amount_cents: 83250, paid_date: '2030-01-14' })).status, 200);
+    s = await state();
+    const j3 = s.tasks.find((t) => t.id === jan.id);
+    assert.deepEqual([j3.status, j3.paid_company, j3.paid_amount_cents, j3.paid_date, j3.expense_id], ['done', true, 83250, '2030-01-14', null]);
+    assert.equal(s.expenses.length, 0);
+    mails.length = 0;
+    await app.locals.tick(at('2030-01-15'));
+    assert.deepEqual(mails.map((m) => [m.subject, m.to]), [['Condomínio — jan/2030: falta anexar o comprovante', ['beto@example.com']]]);
+    // com comprovante anexado, ninguém é cobrado
+    const comp = (await (await beto.up(`/payments/${mar}/files?kind=comprovante`, 'pix.png', Buffer.from('png'))).json()).id;
+    await beto('PATCH', `/payments/${mar}`, { paid_company: true, paid_amount_cents: 80000, paid_date: '2030-01-14' });
+    mails.length = 0;
+    await app.locals.tick(at('2030-01-16'));
+    assert.equal(mails.length, 0);
+
+    // desfazer: o mês volta a ficar em aberto
+    await beto('PATCH', `/payments/${jan.id}`, { paid_company: false });
+    s = await state();
+    assert.deepEqual([s.tasks.find((t) => t.id === jan.id).status, s.tasks.find((t) => t.id === jan.id).paid_amount_cents], ['todo', null]);
+
+    // pago por um sócio: lança na conta corrente; excluir o gasto reabre o mês; não dá para pagar duas vezes
+    const exp = (await beto('POST', '/expenses', { date: '2030-01-15', description: 'Condomínio — jan/2030', amount_cents: 83250, paid_by: betoId, task_id: jan.id })).body.id;
+    assert.equal((await beto('PATCH', `/payments/${jan.id}`, { paid_company: true, paid_amount_cents: 1, paid_date: '2030-01-15' })).status, 400);
+    assert.equal((await state()).tasks.find((t) => t.id === jan.id).status, 'done');
+    await beto('DELETE', `/expenses/${exp}`);
+    s = await state();
+    assert.deepEqual([s.tasks.find((t) => t.id === jan.id).status, s.tasks.find((t) => t.id === jan.id).expense_id], ['todo', null]);
+
+    // limpeza: remover documento e excluir o pagamento apagam os arquivos do disco
+    assert.equal(stored(), 2);
+    const settle = () => new Promise((r) => setTimeout(r, 50)); // a remoção do disco é assíncrona
+    assert.equal((await ana('DELETE', `/payment-files/${boleto}`)).status, 200);
+    await settle();
+    assert.equal(stored(), 1);
+    assert.equal((await beto('DELETE', `/payment-files/${comp}`)).status, 200);
+    await ana.up(`/payments/${mar}/files?kind=boleto`, 'b.pdf', Buffer.from('%PDF'));
+    await settle();
+    assert.equal(stored(), 1);
+    await ana('DELETE', `/tasks/${mar}`);
+    await settle();
+    assert.equal(stored(), 0);
+    // um mês cuja tarefa foi excluída pode ser reaberto de propósito
+    assert.equal((await ana('POST', `/recurrences/${rec}/open`, { due: '2030-03-10' })).status, 201);
+    assert.equal((await ana('POST', `/recurrences/${rec}/open`, { due: '2030-03-10' })).status, 400);
+    assert.equal((await ana.get(`/payment-files/${comp}`)).status, 404);
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migração: o que foi lançado no modelo antigo vira pagamento mensal com comprovante', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-mig-'));
+  const opts = { dbPath: path.join(dir, 'db.sqlite'), uploadDir: path.join(dir, 'u'), filesDir: path.join(dir, 'f'), admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' } };
+  let app = createApp(opts);
+  const db = app.locals.db;
+  try {
+    // Estado como o sistema antigo deixava: tarefa sem mês de referência, comprovante preso ao gasto.
+    db.exec(`
+      INSERT INTO categories (id, name, position) VALUES (1, 'Pagamentos', 1);
+      INSERT INTO recurrences (id, title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, created_by) VALUES (1, 'Aluguel', 450000, 1, '2026-11-05', 1, 10, '3,0', '', 1, 1);
+      INSERT INTO expenses (id, date, description, amount_cents, paid_by, created_by) VALUES (1, '2026-11-04', 'Aluguel — nov/2026', 450000, 1, 1), (2, '2026-11-09', 'Tinta', 9000, 1, 1);
+      INSERT INTO tasks (id, category_id, title, status, due_date, created_by, recurrence_id, amount_cents, expense_id, position) VALUES
+        (1, 1, 'Aluguel — nov/2026', 'done', '2026-11-08', 1, 1, 450000, 1, 1),
+        (2, 1, 'Aluguel — dez/2026', 'todo', '2026-12-05', 1, 1, 450000, NULL, 2),
+        (3, 1, 'Comprar tinta', 'done', NULL, 1, NULL, NULL, 2, 3);
+      INSERT INTO recurrence_runs (recurrence_id, due_date, task_id) VALUES (1, '2026-11-05', 1);
+      INSERT INTO expense_files (id, expense_id, name, filename, size, uploaded_by) VALUES (1, 1, 'comprovante.pdf', 'aaa.pdf', 10, 1), (2, 2, 'nota.pdf', 'bbb.pdf', 10, 1);
+      UPDATE tasks SET occurrence_date = NULL;
+    `);
+    db.close();
+    app = createApp(opts); // a migração roda na partida
+    const d = app.locals.db;
+    const rows = d.prepare('SELECT id, occurrence_date FROM tasks ORDER BY id').all();
+    assert.deepEqual(rows.map((r) => r.occurrence_date), ['2026-11-05', '2026-12-05', null]); // do registro de geração; sem ele, do vencimento
+    assert.deepEqual(d.prepare('SELECT task_id, kind, name, filename FROM payment_files').all().map((r) => ({ ...r })), [{ task_id: 1, kind: 'comprovante', name: 'comprovante.pdf', filename: 'aaa.pdf' }]);
+    assert.deepEqual(d.prepare('SELECT id FROM expense_files').all().map((r) => r.id), [2]); // anexo de gasto comum não é tocado
+    assert.equal(d.prepare('SELECT has_boleto FROM recurrences').get().has_boleto, 1);
+    d.close();
+    app = createApp(opts); // rodar de novo não duplica nada
+    assert.equal(app.locals.db.prepare('SELECT COUNT(*) AS n FROM payment_files').get().n, 1);
+  } finally {
+    try { app.locals.db.close(); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
