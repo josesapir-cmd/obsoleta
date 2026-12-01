@@ -706,7 +706,8 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
                       'excluir'
                     )
                 ),
-                el('p', { class: 'rich' }, richText(c.body)),
+                c.body && el('p', { class: 'rich' }, richText(c.body)),
+                c.files.length > 0 && commentFiles(c),
                 commentReactions(c)
               )
             );
@@ -763,7 +764,98 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
   }
 
   const err = el('p', { class: 'form-error', role: 'alert' });
-  const input = el('textarea', { rows: 2, placeholder: 'Escreva um comentário. Use @ para marcar alguém.', 'aria-label': 'Novo comentário', maxLength: 5000 });
+  // Anexos já publicados num comentário: imagens viram miniatura, o resto vira link.
+  function commentFiles(c) {
+    const mine = c.user_id === me.id || me.is_admin;
+    return el(
+      'div',
+      { class: 'c-files' },
+      c.files.map((f) => {
+        const href = `/api/comment-files/${f.id}`;
+        const image = /\.(jpe?g|png|webp|gif)$/i.test(f.name);
+        return el(
+          'span',
+          { class: `c-file${image ? ' image' : ''}` },
+          el('a', { href, target: '_blank', rel: 'noopener', title: `${f.name} · ${fmtSize(f.size)}` }, image ? el('img', { src: href, alt: f.name, loading: 'lazy' }) : `📎 ${f.name}`),
+          !image && el('span', { class: 'hint' }, fmtSize(f.size)),
+          mine &&
+            el(
+              'button',
+              {
+                class: 'linklike',
+                type: 'button',
+                'aria-label': `Remover anexo ${f.name}`,
+                title: 'Remover anexo',
+                onclick: async () => {
+                  if (!confirm(`Remover o anexo "${f.name}"?`)) return;
+                  await api('DELETE', `/comment-files/${f.id}`).catch((e) => toast(e.message));
+                  shown = '';
+                  load(true);
+                },
+              },
+              '✕'
+            )
+        );
+      })
+    );
+  }
+
+  // Arquivos escolhidos para o próximo comentário. Só saem da fila depois que sobem.
+  const queue = [];
+  let pendingComment = null; // comentário já publicado cujos anexos ainda não subiram todos
+  const queueBox = el('div', { class: 'c-queue' });
+  const progress = el('p', { class: 'form-status', role: 'status', hidden: true }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span'));
+  const drawQueue = () => {
+    dlg.dataset.pending = String(queue.length);
+    queueBox.replaceChildren(
+      ...queue.map((f) =>
+        el(
+          'span',
+          { class: 'c-file' },
+          `📎 ${f.name}`,
+          el('span', { class: 'hint' }, fmtSize(f.size)),
+          el(
+            'button',
+            {
+              class: 'linklike',
+              type: 'button',
+              'aria-label': `Tirar ${f.name} da lista`,
+              title: 'Tirar da lista',
+              onclick: () => {
+                queue.splice(queue.indexOf(f), 1);
+                drawQueue();
+              },
+            },
+            '✕'
+          )
+        )
+      )
+    );
+  };
+  const addToQueue = (list) => {
+    for (const f of list) {
+      if (f.size > MAX_FILE_BYTES) toast(`"${f.name}" passa do limite de 50 MB.`);
+      else if (!f.size) toast(`"${f.name}" está vazio ou é uma pasta.`);
+      else if (queue.length >= 10) toast('No máximo 10 anexos por comentário.');
+      else queue.push(f);
+    }
+    drawQueue();
+  };
+  const picker = el('input', { type: 'file', multiple: true, class: 'sr', tabIndex: -1, 'aria-hidden': 'true', onchange: () => { addToQueue(picker.files); picker.value = ''; } });
+
+  const input = el('textarea', {
+    rows: 2,
+    placeholder: 'Escreva um comentário. Use @ para marcar alguém.',
+    'aria-label': 'Novo comentário',
+    maxLength: 5000,
+    // Colar uma imagem copiada (um print, por exemplo) já a coloca na lista de anexos.
+    onpaste: (e) => {
+      const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+      if (!files.length) return;
+      e.preventDefault();
+      addToQueue(files);
+    },
+  });
   const send = el('button', { class: 'btn primary', type: 'submit' }, 'Comentar');
   const suggest = mentionSuggest(input);
   input.addEventListener('keydown', (e) => {
@@ -790,25 +882,62 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
         class: 'composer',
         onsubmit: async (e) => {
           e.preventDefault();
-          if (!input.value.trim()) return;
+          if (!input.value.trim() && !queue.length) return;
           err.textContent = '';
           send.disabled = true;
           try {
-            await api('POST', '/comments', { kind, id, body: input.value });
-            input.value = '';
-            await load();
+            // Se uma tentativa anterior publicou o texto mas não os anexos, só os anexos são reenviados.
+            if (!pendingComment) {
+              pendingComment = (await api('POST', '/comments', { kind, id, body: input.value, with_files: queue.length > 0 })).id;
+              input.value = '';
+            }
+            while (queue.length) {
+              const f = queue[0];
+              progress.hidden = false;
+              progress.lastChild.textContent = `Enviando ${f.name}…`;
+              try {
+                await uploadFile(`/comments/${pendingComment}/files`, f, (frac) => {
+                  progress.lastChild.textContent = `Enviando ${f.name} (${Math.round(frac * 100)}%)`;
+                });
+              } catch (ex) {
+                throw new Error(`O comentário foi publicado, mas ${queue.length === 1 ? 'o anexo não subiu' : `${queue.length} anexos não subiram`}: ${ex.message} Clique em Comentar para tentar de novo.`);
+              }
+              queue.shift();
+              drawQueue();
+            }
+            pendingComment = null;
           } catch (ex) {
             err.textContent = ex.message;
           }
+          progress.hidden = true;
+          shown = '';
+          await load();
           send.disabled = false;
           input.focus();
         },
       },
       el('div', { class: 'composer-box' }, input, suggest),
+      queueBox,
+      progress,
       err,
-      el('div', { class: 'modal-actions' }, el('span', { class: 'hint' }, 'Ctrl+Enter envia'), el('span', { class: 'spacer' }), send)
+      el(
+        'div',
+        { class: 'modal-actions' },
+        picker,
+        el('button', { class: 'btn quiet', type: 'button', onclick: () => picker.click() }, '📎 Anexar'),
+        el('span', { class: 'hint' }, 'Ctrl+Enter envia'),
+        el('span', { class: 'spacer' }),
+        send
+      )
     )
   );
+  // Arrastar arquivos para qualquer ponto da janela também anexa.
+  dlg.addEventListener('dragover', (e) => hasFiles(e) && e.preventDefault());
+  dlg.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    addToQueue(e.dataTransfer.files);
+  });
   const timer = setInterval(load, 20000);
   const liveLoad = () => load(true);
   liveListeners.add(liveLoad);
@@ -3641,7 +3770,7 @@ function render() {
   const unsaved = (dlg) =>
     dlg.classList.contains('spotlight')
       ? false
-      : dlg.classList.contains('item') ? [...dlg.querySelectorAll('.composer textarea')].some((t) => t.value.trim()) : dlg.dataset.dirty === '1';
+      : dlg.classList.contains('item') ? Number(dlg.dataset.pending) > 0 || [...dlg.querySelectorAll('.composer textarea')].some((t) => t.value.trim()) : dlg.dataset.dirty === '1';
   let downOutside = false;
   document.addEventListener('input', (e) => {
     const dlg = e.target.closest && e.target.closest('dialog');

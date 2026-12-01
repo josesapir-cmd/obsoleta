@@ -735,3 +735,50 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
+  const ana = client(); // admin
+  await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
+  const dora = client();
+  await dora('POST', '/login', { email: 'dora@example.com', password: 'senha-da-dora-123' });
+  const filesDir = `${uploadDir}-arquivos`;
+  const stored = () => fs.readdirSync(filesDir).length;
+  const before = stored();
+  const cat = (await ana('POST', '/categories', { name: 'Anexos' })).body.id;
+  const task = (await ana('POST', '/tasks', { category_id: cat, title: 'Contrato de aluguel' })).body.id;
+  const up = (who, commentId, name, body) =>
+    fetch(`${base}/comments/${commentId}/files`, { method: 'POST', headers: { 'X-Requested-With': 'obsoleta', 'X-File-Name': encodeURIComponent(name), cookie: who.cookie() }, body });
+
+  // comentário sem texto só vale quando vem com anexo
+  assert.equal((await dora('POST', '/comments', { kind: 'task', id: task, body: '' })).status, 400);
+  const c1 = (await dora('POST', '/comments', { kind: 'task', id: task, body: '', with_files: true })).body.id;
+  const c2 = (await dora('POST', '/comments', { kind: 'task', id: task, body: 'Segue a minuta' })).body.id;
+  assert.equal((await up(ana, c1, 'x.pdf', Buffer.from('%PDF'))).status, 403); // só a autora anexa
+  assert.equal((await up(dora, 99999, 'x.pdf', Buffer.from('%PDF'))).status, 404);
+  const f1 = (await (await up(dora, c1, 'minuta v2.pdf', Buffer.from('%PDF minuta'))).json()).id;
+  const f2 = (await (await up(dora, c2, 'foto.png', Buffer.from('png!'))).json()).id;
+  assert.equal(stored(), before + 2);
+
+  const thread = (await ana('GET', `/comments?kind=task&id=${task}`)).body;
+  assert.deepEqual(thread.map((c) => [c.body, c.files]), [['', [{ id: f1, name: 'minuta v2.pdf', size: 11 }]], ['Segue a minuta', [{ id: f2, name: 'foto.png', size: 4 }]]]);
+  const got = await fetch(`${base}/comment-files/${f1}`, { headers: { cookie: ana.cookie() } });
+  assert.equal(await got.text(), '%PDF minuta');
+  assert.equal(got.headers.get('content-type'), 'application/pdf');
+  assert.equal((await fetch(`${base}/comment-files/${f1}`)).status, 401);
+
+  // remover um anexo; excluir o comentário; excluir a tarefa — os arquivos somem do disco
+  const caio = client();
+  await caio('POST', '/login', { email: 'caioreis@example.com', password: 'senha-do-caio-456' });
+  assert.equal((await caio('DELETE', `/comment-files/${f2}`)).status, 403);
+  assert.equal((await dora('DELETE', `/comment-files/${f2}`)).status, 200);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(stored(), before + 1);
+  const f3 = (await (await up(dora, c2, 'outra.png', Buffer.from('png2'))).json()).id;
+  assert.equal((await dora('DELETE', `/comments/${c2}`)).status, 200);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await fetch(`${base}/comment-files/${f3}`, { headers: { cookie: ana.cookie() } })).status, 404);
+  assert.equal(stored(), before + 1);
+  await ana('DELETE', `/tasks/${task}`);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(stored(), before);
+});

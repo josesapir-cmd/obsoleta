@@ -447,6 +447,14 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       detail TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS comment_files (
+      id INTEGER PRIMARY KEY,
+      comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      filename TEXT NOT NULL UNIQUE,
+      size INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
     CREATE TABLE IF NOT EXISTS comment_reactions (
       comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
       user_id INTEGER NOT NULL REFERENCES users(id),
@@ -1192,7 +1200,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   api.delete('/tasks/:id', (req, res) => {
     const gone = q('SELECT title FROM tasks WHERE id = ?').get(intId(req.params.id));
     if (gone) log(req, 'excluiu a tarefa', 'tasks', null, gone.title);
-    q("DELETE FROM comments WHERE kind = 'task' AND target_id = ?").run(intId(req.params.id));
+    deleteComments('task', intId(req.params.id));
     q('DELETE FROM tasks WHERE id = ?').run(intId(req.params.id));
     res.json({ ok: true });
   });
@@ -1261,7 +1269,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const files = q('SELECT filename FROM ref_images WHERE ref_id = ?').all(id);
     const gone = q('SELECT title FROM refs WHERE id = ?').get(id);
     if (gone) log(req, 'excluiu a referência', 'refs', null, gone.title);
-    q("DELETE FROM comments WHERE kind = 'ref' AND target_id = ?").run(id);
+    deleteComments('ref', id);
     q('DELETE FROM refs WHERE id = ?').run(id);
     files.forEach((f) => removeFile(f.filename));
     res.json({ ok: true });
@@ -1414,6 +1422,13 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     }
     res.json({ ok: true });
   });
+
+  // Apaga os comentários de um item (tarefa ou referência) junto com os arquivos anexados a eles.
+  function deleteComments(kind, targetId) {
+    const files = q('SELECT f.filename FROM comment_files f JOIN comments c ON c.id = f.comment_id WHERE c.kind = ? AND c.target_id = ?').all(kind, targetId);
+    q('DELETE FROM comments WHERE kind = ? AND target_id = ?').run(kind, targetId);
+    files.forEach((f) => fs.rm(path.join(filesDir, f.filename), { force: true }, () => {}));
+  }
 
   // ---------- tarefas recorrentes e lembretes ----------
 
@@ -2178,23 +2193,32 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       if (!reactions.has(r.comment_id)) reactions.set(r.comment_id, {});
       (reactions.get(r.comment_id)[r.emoji] ||= []).push(r.user_id);
     }
+    const files = new Map();
+    for (const f of q(
+      `SELECT f.id, f.comment_id, f.name, f.size FROM comment_files f JOIN comments c ON c.id = f.comment_id
+       WHERE c.kind = ? AND c.target_id = ? ORDER BY f.id`
+    ).all(req.query.kind, id)) {
+      if (!files.has(f.comment_id)) files.set(f.comment_id, []);
+      files.get(f.comment_id).push({ id: f.id, name: f.name, size: f.size });
+    }
     res.json(
       q('SELECT id, user_id, body, created_at FROM comments WHERE kind = ? AND target_id = ? ORDER BY id')
         .all(req.query.kind, id)
-        .map((c) => ({ ...c, reactions: reactions.get(c.id) || {} }))
+        .map((c) => ({ ...c, reactions: reactions.get(c.id) || {}, files: files.get(c.id) || [] }))
     );
   });
 
   api.post('/comments', (req, res) => {
     const b = req.body;
     const id = target(b.kind, b.id);
-    const body = text(b.body, 'Comentário', 5000, true);
+    // Comentário só com anexo pode vir sem texto; os arquivos sobem em seguida, um a um.
+    const body = text(b.body, 'Comentário', 5000, !b.with_files);
     const commentId = tx(() => {
       const newId = Number(
         q('INSERT INTO comments (kind, target_id, user_id, body) VALUES (?, ?, ?, ?)').run(b.kind, id, req.user.id, body).lastInsertRowid
       );
       const title = q(`SELECT title FROM ${TARGETS[b.kind]} WHERE id = ?`).get(id).title;
-      log(req, 'comentou em', TARGETS[b.kind], id, title, body.length > 140 ? `${body.slice(0, 140)}…` : body);
+      log(req, 'comentou em', TARGETS[b.kind], id, title, body.length > 140 ? `${body.slice(0, 140)}…` : body || '(anexo)');
       for (const uid of mentionedUsers(body)) {
         if (uid !== req.user.id) q('INSERT INTO comment_mentions (comment_id, user_id) VALUES (?, ?)').run(newId, uid);
       }
@@ -2228,7 +2252,36 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const c = q('SELECT user_id FROM comments WHERE id = ?').get(id);
     if (c) {
       if (c.user_id !== req.user.id && !req.user.is_admin) throw new HttpError(403, 'Só quem escreveu ou um admin pode excluir.');
+      const files = q('SELECT filename FROM comment_files WHERE comment_id = ?').all(id);
       q('DELETE FROM comments WHERE id = ?').run(id);
+      files.forEach((f) => fs.rm(path.join(filesDir, f.filename), { force: true }, () => {}));
+    }
+    res.json({ ok: true });
+  });
+
+  // Anexos de um comentário: só quem escreveu o comentário anexa ou remove.
+  api.post('/comments/:id/files', async (req, res) => {
+    const id = intId(req.params.id);
+    const c = q('SELECT user_id FROM comments WHERE id = ?').get(id);
+    if (!c) throw new HttpError(404, 'Comentário não encontrado.');
+    if (c.user_id !== req.user.id) throw new HttpError(403, 'Só quem escreveu o comentário pode anexar arquivos a ele.');
+    if (q('SELECT COUNT(*) AS n FROM comment_files WHERE comment_id = ?').get(id).n >= 10) bad('Limite de 10 anexos por comentário.');
+    const { name, stored, size } = await receiveUpload(req);
+    const r = q('INSERT INTO comment_files (comment_id, name, filename, size) VALUES (?, ?, ?, ?)').run(id, name, stored, size);
+    res.status(201).json({ id: Number(r.lastInsertRowid) });
+  });
+
+  api.get('/comment-files/:id', (req, res) => {
+    sendStored(req, res, q('SELECT name, filename FROM comment_files WHERE id = ?').get(intId(req.params.id)));
+  });
+
+  api.delete('/comment-files/:id', (req, res) => {
+    const id = intId(req.params.id);
+    const f = q('SELECT f.filename, c.user_id FROM comment_files f JOIN comments c ON c.id = f.comment_id WHERE f.id = ?').get(id);
+    if (f) {
+      if (f.user_id !== req.user.id && !req.user.is_admin) throw new HttpError(403, 'Só quem escreveu ou um admin pode remover o anexo.');
+      q('DELETE FROM comment_files WHERE id = ?').run(id);
+      fs.rm(path.join(filesDir, f.filename), { force: true }, () => {});
     }
     res.json({ ok: true });
   });

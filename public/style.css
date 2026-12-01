@@ -425,6 +425,14 @@ main.tasks { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .react.small { min-width: 0; min-height: 26px; padding: 0 8px; font-size: 14px; gap: 4px; }
 .react.small span { font-size: 12px; }
 .react.add { color: var(--muted); border-style: dashed; font-size: 13px; }
+.c-files, .c-queue { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; margin-top: 4px; }
+.c-queue:empty { display: none; }
+.c-file { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 3px 8px; font-size: 13px; overflow-wrap: anywhere; }
+.c-file a { color: var(--accent); }
+.c-file .hint { font-size: 12px; white-space: nowrap; }
+.c-file .linklike { text-decoration: none; }
+.c-file.image { padding: 4px; align-items: flex-start; }
+.c-file.image img { display: block; max-width: 180px; max-height: 140px; border-radius: 4px; }
 .modal .composer { gap: 8px; }
 .composer-box { position: relative; }
 .composer textarea { width: 100%; display: block; }
