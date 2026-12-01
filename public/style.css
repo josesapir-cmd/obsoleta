@@ -812,6 +812,11 @@ main.people > .hint { padding: 0 16px 24px; }
 #toast button { border: 1px solid currentColor; background: none; color: inherit; border-radius: 6px; padding: 3px 10px; font-weight: 600; cursor: pointer; flex: none; }
 .pill:disabled { cursor: default; opacity: 1; }
 
+/* Com sete abas, o nome da pessoa empurrava "Conta" e "Sair" para outra linha em telas médias. */
+@media (max-width: 1240px) {
+  .who { display: none; }
+}
+
 @media (max-width: 560px) {
   .who, .composer .hint { display: none; }
   .top nav { margin-left: 0; order: 3; width: 100%; }
