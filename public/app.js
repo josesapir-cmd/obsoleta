@@ -869,8 +869,7 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
       'header',
       { class: 'item-head' },
       el('h2', null, title),
-      actions && actions(() => dlg.close()),
-      el('button', { class: 'btn', type: 'button', onclick: () => { dlg.close(); onEdit(); } }, 'Editar'),
+      el('div', { class: 'item-actions' }, actions && actions(() => dlg.close()), el('button', { class: 'btn', type: 'button', onclick: () => { dlg.close(); onEdit(); } }, 'Editar')),
       el('button', { class: 'icon', type: 'button', 'aria-label': 'Fechar', title: 'Fechar', onclick: () => dlg.close() }, '✕')
     ),
     typeof details === 'function' ? details(() => dlg.close()) : details,

@@ -401,8 +401,13 @@ main.tasks { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
 .modal.item { width: min(600px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
 .modal.item[open] { display: flex; flex-direction: column; gap: 12px; }
-.item-head { display: flex; align-items: flex-start; gap: 8px; }
-.item-head h2 { flex: 1; overflow-wrap: anywhere; padding-top: 2px; }
+/* Topo das janelas: o "fechar" fica sempre no canto; o título nunca fica mais estreito que
+   200 px, e os botões de ação descem juntos para a linha de baixo quando não cabem ao lado. */
+.item-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; padding-right: 36px; }
+.item-head > :first-child { flex: 1 1 200px; min-width: 0; }
+.item-head h2 { overflow-wrap: break-word; padding-top: 2px; }
+.item-head > .icon { position: absolute; top: 16px; right: 14px; }
+.item-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .modal.item h3 { font: 600 13px var(--sans); color: var(--muted); margin: 4px 0 0; text-transform: uppercase; letter-spacing: 0.05em; }
 .details { display: flex; flex-direction: column; gap: 10px; }
 .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
