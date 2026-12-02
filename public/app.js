@@ -2279,7 +2279,7 @@ function recurrencesDialog() {
 // ---------- financeiro: pagamentos mês a mês ----------
 // Cada vencimento de uma recorrência é o pagamento de um mês: boleto → pagamento → comprovante.
 
-const finUi = { area: location.hash === '#conta' ? 'ledger' : 'payments', selected: null, offset: 0, draft: null };
+const finUi = { area: location.hash === '#conta' ? 'ledger' : 'payments', selected: null, draft: null, scrollLeft: null, reveal: null };
 const PAY_MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 const TONES = { previsto: 'Previsto', aberto: 'Sem registro', boleto: 'Aguardando boleto', pagar: 'A pagar', atrasado: 'Atrasado', semComprovante: 'Pago, falta comprovante', pago: 'Pago', concluido: 'Concluído' };
 
@@ -2359,8 +2359,7 @@ function openPayment(t, toComments = false) {
   view = 'ledger';
   finUi.area = 'payments';
   finUi.selected = `t:${t.id}`;
-  const at = ymIndex(paymentMonth(t) || today().slice(0, 7)) - ymIndex(today().slice(0, 7)) - finUi.offset;
-  if (at < -1 || at > 2) finUi.offset += at; // traz o mês do pagamento para a janela visível
+  finUi.reveal = paymentMonth(t) || null; // a linha do tempo rola até o mês do pagamento
   history.replaceState(null, '', '#pagamentos');
   render();
   if (!toComments) return revealPanel();
@@ -2435,6 +2434,37 @@ function paymentThread(t) {
     th.watch();
   }
   return th.node;
+}
+
+// A linha do tempo rola dentro da seção, com a coluna dos nomes parada. A tela é redesenhada a cada
+// atualização, então a posição da rolagem é guardada e reposta; na primeira vez, abre no mês atual.
+function payScrollTo(ym, smooth = false) {
+  const sc = root.querySelector('.pay-scroll');
+  const col = sc && sc.querySelector(`.pay-month[data-ym="${ym}"]`);
+  if (!col) return;
+  const first = sc.querySelector('.pay-corner').offsetWidth;
+  sc.scrollTo({ left: col.offsetLeft - first, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function restorePayScroll() {
+  const sc = root.querySelector('.pay-scroll');
+  if (!sc) return;
+  const first = sc.querySelector('.pay-corner').offsetWidth;
+  const now = today().slice(0, 7);
+  if (finUi.scrollLeft == null) {
+    // Havendo espaço para três meses, o anterior fica à vista antes do atual.
+    const col = sc.querySelector('.pay-month');
+    const roomy = col && sc.clientWidth - first >= col.offsetWidth * 3;
+    payScrollTo(roomy && sc.querySelector(`.pay-month[data-ym="${ymAdd(now, -1)}"]`) ? ymAdd(now, -1) : now);
+  } else {
+    sc.scrollLeft = finUi.scrollLeft;
+  }
+  if (finUi.reveal) {
+    const col = sc.querySelector(`.pay-month[data-ym="${finUi.reveal}"]`);
+    if (col && (col.offsetLeft - first < sc.scrollLeft || col.offsetLeft + col.offsetWidth > sc.scrollLeft + sc.clientWidth)) payScrollTo(finUi.reveal);
+    finUi.reveal = null;
+  }
+  finUi.scrollLeft = sc.scrollLeft;
 }
 
 function finSwitch() {
@@ -2831,7 +2861,12 @@ function paymentPanel(sel) {
 
 function paymentsView() {
   const now = today().slice(0, 7);
-  const months = [-1, 0, 1, 2].map((n) => ymAdd(now, n + finUi.offset));
+  // Meses à vista: do primeiro vencimento (até dois anos atrás) a seis meses à frente.
+  const known = [...state.recurrences.map((r) => r.first_due.slice(0, 7)), ...state.tasks.filter((t) => t.recurrence_id != null).map(paymentMonth).filter(Boolean)];
+  const firstYm = [ymAdd(now, -1), ...known].reduce((a, b) => (b < a ? b : a));
+  const lastYm = [ymAdd(now, 6), ...known.map((ym) => ymAdd(ym, 1))].reduce((a, b) => (b > a ? b : a));
+  const months = [];
+  for (let ym = firstYm < ymAdd(now, -24) ? ymAdd(now, -24) : firstYm; ym <= lastYm; ym = ymAdd(ym, 1)) months.push(ym);
   const recs = [...state.recurrences].sort((a, b) => Number(b.active) - Number(a.active));
   const pending = state.tasks
     .filter((t) => t.recurrence_id != null)
@@ -2844,21 +2879,23 @@ function paymentsView() {
     sel = selectedPayment();
   }
   const move = (n) => () => {
-    finUi.offset = n === 0 ? 0 : finUi.offset + n;
-    render();
+    const sc = root.querySelector('.pay-scroll');
+    if (!sc) return;
+    if (n === 0) return payScrollTo(now, true);
+    sc.scrollBy({ left: n * sc.querySelector('.pay-month').offsetWidth, behavior: 'smooth' });
   };
   const pill = (on, label) => el('span', { class: `pay-pill${on ? ' on' : ''}` }, on ? `✓ ${label}` : label);
 
-  const cell = (r, ym, i) => {
+  const cell = (r, ym) => {
     const c = payCell(r, ym);
-    if (!c) return el('span', { class: `pay-cell none m${i}` }, '—');
+    if (!c) return el('span', { class: 'pay-cell none' }, '—');
     const t = c.task;
     const paid = t && paidInfo(t);
     const amount = t ? (paid && !paid.bare ? paid.amount : t.amount_cents) : r.amount_cents;
     return el(
       'button',
       {
-        class: `pay-cell t-${c.tone} m${i}${sel && sel.key === c.key ? ' on' : ''}`,
+        class: `pay-cell t-${c.tone}${sel && sel.key === c.key ? ' on' : ''}`,
         type: 'button',
         'aria-pressed': String(!!sel && sel.key === c.key),
         'aria-label': `${r.title}, ${ymLabel(ym)}: ${TONES[c.tone]}`,
@@ -2907,15 +2944,6 @@ function paymentsView() {
       { class: 'toolbar' },
       el('button', { class: 'btn primary', type: 'button', onclick: () => recurrenceDialog(null) }, '+ Pagamento recorrente'),
       state.recurrences.length > 0 && el('button', { class: 'btn', type: 'button', onclick: recurrencesDialog }, 'Recorrências e e-mail'),
-      el('span', { class: 'spacer' }),
-      state.recurrences.length > 0 &&
-        el(
-          'div',
-          { class: 'pay-nav', role: 'group', 'aria-label': 'Meses à vista' },
-          el('button', { class: 'btn', type: 'button', 'aria-label': 'Meses anteriores', title: 'Meses anteriores', onclick: move(-1) }, '‹'),
-          el('button', { class: 'btn', type: 'button', disabled: finUi.offset === 0, onclick: move(0) }, 'Hoje'),
-          el('button', { class: 'btn', type: 'button', 'aria-label': 'Meses seguintes', title: 'Meses seguintes', onclick: move(1) }, '›')
-        )
     ),
     state.recurrences.length === 0
       ? el('p', { class: 'hint empty' }, 'Nenhum pagamento recorrente ainda. Cadastre o aluguel e o condomínio: cada mês vira um pagamento com espaço para o boleto, o registro de quem pagou e o comprovante.')
@@ -2927,23 +2955,43 @@ function paymentsView() {
             { class: 'pay-grid', 'aria-label': 'Pagamentos por mês' },
             el(
               'div',
-              { class: 'pay-row pay-months' },
+              { class: 'pay-head' },
               el('h1', null, 'Pagamentos'),
-              months.map((ym, i) => el('div', { class: `pay-month m${i}${ym === now ? ' now' : ''}` }, el('span', null, ymLabel(ym)), el('span', { class: 'hint' }, ym === now ? 'mês atual' : ym > now ? 'previsto' : ' ')))
-            ),
-            recs.map((r) =>
               el(
                 'div',
-                { class: `pay-row${r.active ? '' : ' paused'}` },
-                el(
-                  'div',
-                  { class: 'pay-rowhead' },
-                  el('button', { class: 'pay-name', type: 'button', title: 'Editar recorrência', onclick: () => recurrenceDialog(r) }, r.title),
-                  el('span', { class: 'hint' }, r.active ? `${r.interval_months === 1 ? 'Vence todo dia' : `${(INTERVALS.find(([m]) => m === r.interval_months) || [])[1]}, dia`} ${Number(r.first_due.slice(8, 10))}` : 'Pausada'),
-                  el('span', { class: 'hint' }, `Responsável: ${r.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'ninguém'}`),
-                  el('span', { class: 'hint' }, r.has_boleto ? 'Com boleto' : 'Sem boleto (PIX ou transferência)')
-                ),
-                months.map((ym, i) => cell(r, ym, i))
+                { class: 'pay-nav', role: 'group', 'aria-label': 'Rolar os meses' },
+                el('button', { class: 'btn', type: 'button', 'aria-label': 'Meses anteriores', title: 'Meses anteriores', onclick: move(-1) }, '‹'),
+                el('button', { class: 'btn', type: 'button', title: 'Voltar ao mês atual', onclick: move(0) }, 'Hoje'),
+                el('button', { class: 'btn', type: 'button', 'aria-label': 'Meses seguintes', title: 'Meses seguintes', onclick: move(1) }, '›')
+              )
+            ),
+            el(
+              'div',
+              {
+                class: 'pay-scroll',
+                tabIndex: 0,
+                role: 'group',
+                'aria-label': 'Linha do tempo dos pagamentos',
+                onscroll: (e) => {
+                  finUi.scrollLeft = e.currentTarget.scrollLeft;
+                },
+              },
+              el(
+                'div',
+                { class: 'pay-table', style: { '--pay-n': String(months.length) } },
+                el('div', { class: 'pay-corner' }),
+                months.map((ym) => el('div', { class: `pay-month${ym === now ? ' now' : ''}`, 'data-ym': ym }, el('span', null, ymLabel(ym)), el('span', { class: 'hint' }, ym === now ? 'mês atual' : ym > now ? 'previsto' : ' '))),
+                recs.flatMap((r) => [
+                  el(
+                    'div',
+                    { class: `pay-rowhead${r.active ? '' : ' paused'}` },
+                    el('button', { class: 'pay-name', type: 'button', title: 'Editar recorrência', onclick: () => recurrenceDialog(r) }, r.title),
+                    el('span', { class: 'hint' }, r.active ? `${r.interval_months === 1 ? 'Todo dia' : `${(INTERVALS.find(([m]) => m === r.interval_months) || [])[1]}, dia`} ${Number(r.first_due.slice(8, 10))}` : 'Pausada'),
+                    el('span', { class: 'hint' }, r.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'Sem responsável'),
+                    el('span', { class: 'hint' }, r.has_boleto ? 'Com boleto' : 'Sem boleto')
+                  ),
+                  ...months.map((ym) => el('div', { class: `pay-slotcell${ym === now ? ' now' : ''}` }, cell(r, ym))),
+                ])
               )
             ),
             el('p', { class: 'pay-legend hint' }, 'Em cada mês: a situação, o valor e os documentos. ', pill(true, 'boleto'), ' anexado ', pill(false, 'boleto'), ' falta', el('span', { class: 'pay-drop-tip' }, ' · No computador, arraste o boleto ou o comprovante para cima do mês.'))
@@ -4358,6 +4406,7 @@ function render() {
     prunePaymentThreads(null, true); // nada de uma sessão passa para a próxima pessoa que entrar
     finUi.selected = null;
     finUi.draft = null;
+    finUi.scrollLeft = null;
     for (const d of document.querySelectorAll('dialog')) d.remove();
     root.replaceChildren(loginView());
     return;
@@ -4444,6 +4493,7 @@ function render() {
 
   const board = root.querySelector('.board');
   if (board) board.scrollLeft = scrollLeft;
+  restorePayScroll();
   // No celular as abas rolam para o lado: garante que a aba atual esteja à vista.
   const current = root.querySelector('.tab.on');
   if (current && current.scrollIntoView) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
