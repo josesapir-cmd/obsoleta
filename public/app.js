@@ -1352,6 +1352,11 @@ function openActivityTarget(a) {
     go('ledger', '#pagamentos');
     return recurrencesDialog();
   }
+  if (a.kind === 'suppliers') {
+    finUi.area = 'payments';
+    go('ledger', '#pagamentos');
+    return suppliersDialog();
+  }
   if (a.kind === 'books') {
     go('books', '#catalogo');
     return a.target_id ? bookDialog(a.target_id) : undefined;
@@ -2177,19 +2182,154 @@ function recurrenceDialog(r) {
       { name: 'interval_months', label: 'Repete', type: 'select', numeric: true, value: r ? r.interval_months : 1, options: INTERVALS },
       { name: 'category_id', label: 'Categoria no quadro', type: 'select', numeric: true, value: r ? r.category_id : state.categories[0].id, options: state.categories.map((c) => [c.id, c.name]) },
       { name: 'assignees', label: 'Responsáveis', type: 'checks', value: r ? r.assignees : [me.id], options: people.map((u) => [u.id, u.name]) },
-      { name: 'has_boleto', label: 'Chega boleto todo mês (desmarque se é PIX ou transferência)', type: 'checkbox', value: r ? r.has_boleto : true },
+      { name: 'method', label: 'Forma de pagamento', type: 'select', value: !r || r.has_boleto ? 'boleto' : 'pix', options: [['boleto', 'Boleto (chega todo mês)'], ['pix', 'PIX']] },
+      {
+        name: 'supplier_id',
+        label: 'Fornecedor',
+        type: 'select',
+        numeric: true,
+        value: (r && r.supplier_id) || 0,
+        options: [[0, '— Nenhum —'], ...state.suppliers.map((x) => [x.id, x.pix_key ? `${x.name} · PIX ${PIX_KINDS[x.pix_type]}` : `${x.name} · sem PIX`])],
+        hint: state.suppliers.length ? 'Quem recebe. Para pagamento por PIX, a chave vem do cadastro do fornecedor.' : 'Nenhum fornecedor cadastrado ainda: cadastre em Financeiro → Fornecedores e volte aqui.',
+      },
       { name: 'lead_days', label: 'Abrir o pagamento do mês', type: 'select', numeric: true, value: r ? r.lead_days : 10, options: [[5, '5 dias antes do vencimento'], [10, '10 dias antes do vencimento'], [15, '15 dias antes do vencimento'], [30, '30 dias antes do vencimento']] },
       { name: 'remind', label: 'Lembretes por e-mail aos responsáveis', type: 'checks', value: r ? r.remind : [3, 0], options: REMINDERS },
       { name: 'note', label: 'Observação', type: 'textarea', value: r && r.note },
       r && { name: 'active', label: 'Ativa (desmarque para pausar)', type: 'checkbox', value: r.active },
     ].filter(Boolean),
-    onSubmit: ({ amount, ...v }) => {
+    onSubmit: ({ amount, method, ...v }) => {
       v.amount_cents = amount.trim() ? parseMoney(amount) : null;
+      v.has_boleto = method === 'boleto';
+      v.supplier_id = v.supplier_id || null;
       return r ? api('PATCH', `/recurrences/${r.id}`, v) : api('POST', '/recurrences', v);
     },
     onDelete: r ? () => api('DELETE', `/recurrences/${r.id}`) : null,
     deleteLabel: 'Excluir recorrência',
   });
+}
+
+// ---------- fornecedores e chaves PIX ----------
+
+const PIX_KINDS = { cnpj: 'CNPJ', cpf: 'CPF', email: 'e-mail', telefone: 'celular', aleatoria: 'chave aleatória' };
+const supplierById = (id) => state.suppliers.find((x) => x.id === id);
+function fmtPix(x) {
+  if (x.pix_type === 'cpf') return x.pix_key.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
+  if (x.pix_type === 'cnpj') return x.pix_key.replace(/^(.{2})(.{3})(.{3})(.{4})(.{2})$/, '$1.$2.$3/$4-$5');
+  if (x.pix_type === 'telefone') return x.pix_key.replace(/^\+55(\d{2})(\d{4,5})(\d{4})$/, '+55 ($1) $2-$3');
+  return x.pix_key;
+}
+
+// Copia a chave como o banco a aceita ao colar (sem pontuação).
+async function copyPix(x) {
+  try {
+    await navigator.clipboard.writeText(x.pix_key);
+  } catch {
+    const t = el('textarea', { value: x.pix_key, class: 'sr' });
+    document.body.append(t);
+    t.select();
+    const ok = document.execCommand('copy');
+    t.remove();
+    if (!ok) return toast(`Não deu para copiar. A chave é ${x.pix_key}`);
+  }
+  toast(`Chave PIX copiada: ${fmtPix(x)}`);
+}
+
+// onCreated(id): chamado depois de cadastrar um fornecedor novo (para já ligá-lo a um pagamento, por exemplo).
+function supplierDialog(x, onCreated) {
+  const used = x ? state.recurrences.filter((r) => r.supplier_id === x.id).length : 0;
+  formDialog({
+    title: x ? 'Editar fornecedor' : 'Novo fornecedor',
+    fields: [
+      { name: 'name', label: 'Nome', value: x && x.name, required: true, placeholder: 'Ex.: Imobiliária, contador, faxina' },
+      { name: 'pix_type', label: 'Chave PIX', type: 'select', value: (x && x.pix_type) || '', options: [['', 'Sem PIX cadastrado'], ...Object.entries(PIX_KINDS).map(([v, label]) => [v, label[0].toUpperCase() + label.slice(1)])] },
+      { name: 'pix_key', label: 'Chave', value: x && x.pix_key ? fmtPix(x) : '', placeholder: 'Cole ou digite a chave', hint: 'CPF, CNPJ e celular podem vir com pontuação. CPF e CNPJ têm os dígitos conferidos.' },
+      { name: 'pix_holder', label: 'Titular da conta', value: x && x.pix_holder, placeholder: 'Nome que o banco mostra ao pagar', hint: 'Opcional. Serve para conferir, na hora do PIX, se o dinheiro vai para quem deve.' },
+      { name: 'note', label: 'Observação', type: 'textarea', value: x && x.note },
+    ],
+    onSubmit: async (v) => {
+      if (x) return api('PATCH', `/suppliers/${x.id}`, v);
+      const { id } = await api('POST', '/suppliers', v);
+      if (onCreated) await onCreated(id);
+    },
+    onDelete: x ? () => api('DELETE', `/suppliers/${x.id}`) : null,
+    deleteLabel: used ? `Excluir fornecedor (sai de ${used} pagamento${used > 1 ? 's' : ''})` : 'Excluir fornecedor',
+  });
+}
+
+function suppliersDialog() {
+  const edit = (x) => {
+    dlg.close();
+    supplierDialog(x);
+  };
+  const dlg = el(
+    'dialog',
+    { class: 'modal item' },
+    el(
+      'header',
+      { class: 'item-head' },
+      el('h2', null, 'Fornecedores'),
+      el('div', { class: 'item-actions' }, el('button', { class: 'btn primary', type: 'button', onclick: () => edit(null) }, '+ Novo')),
+      el('button', { class: 'icon', type: 'button', 'aria-label': 'Fechar', title: 'Fechar', onclick: () => dlg.close() }, '✕')
+    ),
+    el('p', { class: 'hint' }, 'Quem recebe os pagamentos. A chave PIX fica guardada aqui e aparece no pagamento do mês, pronta para copiar. Toda troca de chave vai para as novidades.'),
+    state.suppliers.length === 0 && el('p', { class: 'hint' }, 'Nenhum fornecedor ainda.'),
+    el(
+      'ul',
+      { class: 'supplier-list' },
+      state.suppliers.map((x) => {
+        const used = state.recurrences.filter((r) => r.supplier_id === x.id).map((r) => r.title);
+        return el(
+          'li',
+          null,
+          el(
+            'div',
+            { class: 'supplier-main' },
+            el('strong', null, x.name),
+            el('span', { class: 'hint' }, x.pix_key ? `PIX (${PIX_KINDS[x.pix_type]}): ${fmtPix(x)}${x.pix_holder ? ` · ${x.pix_holder}` : ''}` : 'Sem PIX cadastrado'),
+            el('span', { class: 'hint' }, used.length ? `Usado em: ${used.join(', ')}` : 'Ainda não usado em nenhum pagamento')
+          ),
+          x.pix_key && el('button', { class: 'btn', type: 'button', onclick: () => copyPix(x) }, 'Copiar chave'),
+          el('button', { class: 'btn', type: 'button', onclick: () => edit(x) }, 'Editar')
+        );
+      })
+    )
+  );
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+// A chave PIX de quem recebe, dentro do passo "Pagamento" do mês.
+function pixBox(r) {
+  const x = r && r.supplier_id ? supplierById(r.supplier_id) : null;
+  if (x && x.pix_key) {
+    return el(
+      'div',
+      { class: 'pay-pix' },
+      el(
+        'div',
+        { class: 'pay-pix-main' },
+        el('span', { class: 'hint' }, `PIX de ${x.name} · ${PIX_KINDS[x.pix_type]}`),
+        el('strong', { class: 'pay-pix-key' }, fmtPix(x)),
+        x.pix_holder && el('span', { class: 'hint' }, `Titular: ${x.pix_holder}`)
+      ),
+      el('button', { class: 'btn', type: 'button', onclick: () => copyPix(x) }, 'Copiar chave')
+    );
+  }
+  if (!r || r.has_boleto) return null; // pagamento por boleto sem PIX guardado: nada a mostrar
+  return el(
+    'div',
+    { class: 'pay-pix missing' },
+    el('span', { class: 'hint' }, x ? `${x.name} ainda não tem chave PIX cadastrada.` : 'Este pagamento é por PIX, mas ainda não tem fornecedor com a chave cadastrada.'),
+    el(
+      'div',
+      { class: 'pay-pix-actions' },
+      x
+        ? el('button', { class: 'btn', type: 'button', onclick: () => supplierDialog(x) }, 'Cadastrar a chave')
+        : el('button', { class: 'btn', type: 'button', onclick: () => supplierDialog(null, (id) => api('PATCH', `/recurrences/${r.id}`, { supplier_id: id })) }, 'Cadastrar fornecedor'),
+      !x && state.suppliers.length > 0 && el('button', { class: 'linklike', type: 'button', onclick: () => recurrenceDialog(r) }, 'ou escolher um já cadastrado')
+    )
+  );
 }
 
 function recurrencesDialog() {
@@ -2229,6 +2369,8 @@ function recurrencesDialog() {
                 (INTERVALS.find(([n]) => n === r.interval_months) || [])[1].toLowerCase(),
                 cat && cat.name,
                 r.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'sem responsável',
+                r.has_boleto ? 'boleto' : 'PIX',
+                (supplierById(r.supplier_id) || {}).name,
                 r.remind.length ? `${r.remind.length} lembrete(s)` : 'sem lembrete',
               ].filter(Boolean).join(' · ')
             )
@@ -2828,6 +2970,7 @@ function paymentPanel(sel) {
           : el(
               'div',
               { class: 'pay-form' },
+              pixBox(r),
               el(
                 'div',
                 { class: 'pay-fields three' },
@@ -2944,6 +3087,7 @@ function paymentsView() {
       { class: 'toolbar' },
       el('button', { class: 'btn primary', type: 'button', onclick: () => recurrenceDialog(null) }, '+ Pagamento recorrente'),
       state.recurrences.length > 0 && el('button', { class: 'btn', type: 'button', onclick: recurrencesDialog }, 'Recorrências e e-mail'),
+      el('button', { class: 'btn', type: 'button', onclick: suppliersDialog }, `Fornecedores${state.suppliers.length ? ` (${state.suppliers.length})` : ''}`),
     ),
     state.recurrences.length === 0
       ? el('p', { class: 'hint empty' }, 'Nenhum pagamento recorrente ainda. Cadastre o aluguel e o condomínio: cada mês vira um pagamento com espaço para o boleto, o registro de quem pagou e o comprovante.')
@@ -2988,7 +3132,7 @@ function paymentsView() {
                     el('button', { class: 'pay-name', type: 'button', title: 'Editar recorrência', onclick: () => recurrenceDialog(r) }, r.title),
                     el('span', { class: 'hint' }, r.active ? `${r.interval_months === 1 ? 'Todo dia' : `${(INTERVALS.find(([m]) => m === r.interval_months) || [])[1]}, dia`} ${Number(r.first_due.slice(8, 10))}` : 'Pausada'),
                     el('span', { class: 'hint' }, r.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'Sem responsável'),
-                    el('span', { class: 'hint' }, r.has_boleto ? 'Com boleto' : 'Sem boleto')
+                    el('span', { class: 'hint' }, [r.has_boleto ? 'Boleto' : 'PIX', (supplierById(r.supplier_id) || {}).name].filter(Boolean).join(' · '))
                   ),
                   ...months.map((ym) => el('div', { class: `pay-slotcell${ym === now ? ' now' : ''}` }, cell(r, ym))),
                 ])

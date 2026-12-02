@@ -685,6 +685,15 @@ main.payments > .hint.empty { padding: 24px 16px; max-width: 70ch; }
 .pay-field input[type='date'] { -webkit-appearance: none; appearance: none; display: block; }
 .pay-field input[type='date']::-webkit-date-and-time-value { text-align: left; }
 .pay-paid .linklike { font-size: 13px; padding: 4px 0; }
+.pay-pix { align-self: stretch; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 10px 12px; }
+.pay-pix.missing { border-style: dashed; flex-direction: column; align-items: flex-start; }
+.pay-pix-main { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pay-pix-key { font-size: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; user-select: all; }
+.pay-pix-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.supplier-list { display: flex; flex-direction: column; overflow-y: auto; }
+.supplier-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); }
+.supplier-main { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.supplier-main .hint { overflow-wrap: anywhere; }
 .pay-reminders { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
 .pay-reminders h3 { margin: 0; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
 .pay-comments { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }

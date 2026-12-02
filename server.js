@@ -77,6 +77,55 @@ function httpUrl(v) {
   return u.href;
 }
 
+// Chaves PIX: guardadas já normalizadas (só dígitos, minúsculas), como o banco as aceita ao colar.
+const PIX_TYPES = { cnpj: 'CNPJ', cpf: 'CPF', email: 'e-mail', telefone: 'celular', aleatoria: 'chave aleatória' };
+function cpfOk(d) {
+  const dv = (n) => {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += Number(d[i]) * (n + 1 - i);
+    return ((sum * 10) % 11) % 10;
+  };
+  return !/^(\d)\1+$/.test(d) && dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
+}
+// Vale também para o CNPJ com letras: cada caractere entra na conta pelo código menos 48.
+function cnpjOk(c) {
+  const dv = (n) => {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += (c.charCodeAt(i) - 48) * (((n - 1 - i) % 8) + 2);
+    return sum % 11 < 2 ? 0 : 11 - (sum % 11);
+  };
+  return !/^0+$/.test(c) && dv(12) === Number(c[12]) && dv(13) === Number(c[13]);
+}
+function pixKey(type, raw) {
+  if (!Object.hasOwn(PIX_TYPES, type)) bad('Tipo de chave PIX inválido.');
+  let v = text(raw, 'Chave PIX', 140, true);
+  if (type === 'cpf') {
+    v = v.replace(/[.\s-]/g, '');
+    if (!/^\d{11}$/.test(v) || !cpfOk(v)) bad('CPF inválido: confira os dígitos.');
+  } else if (type === 'cnpj') {
+    v = v.replace(/[.\/\s-]/g, '').toUpperCase();
+    if (!/^[0-9A-Z]{12}\d{2}$/.test(v) || !cnpjOk(v)) bad('CNPJ inválido: confira os dígitos.');
+  } else if (type === 'email') {
+    v = v.toLowerCase();
+    if (v.length > 77 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) bad('E-mail inválido.');
+  } else if (type === 'telefone') {
+    let d = v.replace(/[\s()+.-]/g, '');
+    if (/^\d{10,11}$/.test(d)) d = `55${d}`;
+    if (!/^55\d{10,11}$/.test(d)) bad('Celular inválido: informe DDD e número.');
+    v = `+${d}`;
+  } else {
+    v = v.toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)) bad('Chave aleatória inválida: são 32 letras e números separados por hifens.');
+  }
+  return v;
+}
+function pixLabel(type, key) {
+  if (type === 'cpf') return key.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
+  if (type === 'cnpj') return key.replace(/^(.{2})(.{3})(.{3})(.{4})(.{2})$/, '$1.$2.$3/$4-$5');
+  if (type === 'telefone') return key.replace(/^\+55(\d{2})(\d{4,5})(\d{4})$/, '+55 ($1) $2-$3');
+  return key;
+}
+
 function dueDate(v) {
   if (v == null || v === '') return null;
   if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v))) {
@@ -549,6 +598,22 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!db.prepare('PRAGMA table_info(recurrences)').all().some((c) => c.name === 'has_boleto')) {
       db.exec('ALTER TABLE recurrences ADD COLUMN has_boleto INTEGER NOT NULL DEFAULT 1');
     }
+    // Fornecedores: quem recebe um pagamento, com a chave PIX já guardada para os que não mandam boleto.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS suppliers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        pix_type TEXT,
+        pix_key TEXT,
+        pix_holder TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        created_by INTEGER REFERENCES users(id),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    if (!db.prepare('PRAGMA table_info(recurrences)').all().some((c) => c.name === 'supplier_id')) {
+      db.exec('ALTER TABLE recurrences ADD COLUMN supplier_id INTEGER');
+    }
     // Adapta o que já foi lançado no modelo anterior (roda a cada partida; só age no que falta):
     // 1) cada tarefa recorrente passa a saber de qual vencimento ela é;
     db.exec(`UPDATE tasks SET occurrence_date = COALESCE((SELECT due_date FROM recurrence_runs r WHERE r.task_id = tasks.id), due_date)
@@ -976,7 +1041,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     }
     res.json({
       mail_enabled: !!mailer,
-      recurrences: q('SELECT id, title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto FROM recurrences ORDER BY title COLLATE NOCASE')
+      suppliers: q('SELECT id, name, pix_type, pix_key, pix_holder, note FROM suppliers ORDER BY name COLLATE NOCASE').all(),
+      recurrences: q('SELECT id, title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto, supplier_id FROM recurrences ORDER BY title COLLATE NOCASE')
         .all()
         .map((r) => ({ ...r, active: !!r.active, has_boleto: !!r.has_boleto, remind: r.remind ? r.remind.split(',').map(Number) : [], assignees: recAssignees.get(r.id) || [], next_due: nextDue(r) })),
       activity_unread: q('SELECT COUNT(*) AS n FROM activity WHERE id > ? AND user_id <> ?').get(req.user.activity_seen, req.user.id).n,
@@ -1574,8 +1640,10 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       }
     };
     const tasks = q(
-      `SELECT t.id, t.title, t.status, t.due_date, t.amount_cents, t.expense_id, t.paid_company, t.paid_date, r.remind, r.has_boleto
-       FROM tasks t JOIN recurrences r ON r.id = t.recurrence_id WHERE t.due_date IS NOT NULL AND r.remind <> ''`
+      `SELECT t.id, t.title, t.status, t.due_date, t.amount_cents, t.expense_id, t.paid_company, t.paid_date, r.remind, r.has_boleto,
+              s.name AS supplier, s.pix_type, s.pix_key, s.pix_holder
+       FROM tasks t JOIN recurrences r ON r.id = t.recurrence_id LEFT JOIN suppliers s ON s.id = r.supplier_id
+       WHERE t.due_date IS NOT NULL AND r.remind <> ''`
     ).all();
     for (const t of tasks) {
       const has = (kind) => !!q('SELECT 1 FROM payment_files WHERE task_id = ? AND kind = ? LIMIT 1').get(t.id, kind);
@@ -1608,9 +1676,11 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
         `${t.title} ${when}.`,
         t.amount_cents ? `Valor previsto: ${money(t.amount_cents)}.` : '',
         missingBoleto ? 'O boleto deste mês ainda não foi anexado.' : '',
+        t.pix_key ? `PIX de ${t.supplier} (${PIX_TYPES[t.pix_type]}): ${pixLabel(t.pix_type, t.pix_key)}${t.pix_holder ? ` — titular: ${t.pix_holder}` : ''}.` : '',
+        !t.has_boleto && !t.pix_key ? 'Pagamento por PIX, mas a chave ainda não foi cadastrada no fornecedor.' : '',
         `Responsáveis: ${assignees.map((u) => u.name).join(', ')}.`,
         '',
-        'Em Financeiro → Pagamentos: anexe o boleto, registre o pagamento em nome de quem pagou e anexe o comprovante.',
+        `Em Financeiro → Pagamentos: ${t.has_boleto ? 'anexe o boleto, ' : ''}registre o pagamento em nome de quem pagou e anexe o comprovante.`,
       ]);
     }
     return sent;
@@ -1640,6 +1710,11 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     }
     const categoryId = 'category_id' in b ? intId(b.category_id, 'Categoria') : current && current.category_id;
     if (!q('SELECT id FROM categories WHERE id = ?').get(categoryId)) bad('Categoria inexistente.');
+    let supplierId = current ? current.supplier_id : null;
+    if ('supplier_id' in b) {
+      supplierId = b.supplier_id == null ? null : intId(b.supplier_id, 'Fornecedor');
+      if (supplierId && !q('SELECT id FROM suppliers WHERE id = ?').get(supplierId)) bad('Fornecedor inexistente.');
+    }
     return {
       title: 'title' in b ? text(b.title, 'Nome', 120, true) : current && current.title,
       amount,
@@ -1651,6 +1726,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       note: 'note' in b ? text(b.note, 'Observação', 2000) : current ? current.note : '',
       active: 'active' in b ? (b.active ? 1 : 0) : current ? current.active : 1,
       hasBoleto: 'has_boleto' in b ? (b.has_boleto ? 1 : 0) : current ? current.has_boleto : 1,
+      supplierId,
     };
   }
   function setRecurrenceAssignees(id, list) {
@@ -1667,8 +1743,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!f.title) bad('Nome é obrigatório.');
     const id = tx(() => {
       const newId = Number(
-        q('INSERT INTO recurrences (title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-          f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, req.user.id
+        q('INSERT INTO recurrences (title, amount_cents, category_id, first_due, interval_months, lead_days, remind, note, active, has_boleto, supplier_id, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, f.supplierId, req.user.id
         ).lastInsertRowid
       );
       if ('assignees' in req.body) setRecurrenceAssignees(newId, req.body.assignees);
@@ -1685,8 +1761,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!cur) throw new HttpError(404, 'Tarefa recorrente não encontrada.');
     const f = recurrenceFields(req.body, cur);
     tx(() => {
-      q('UPDATE recurrences SET title = ?, amount_cents = ?, category_id = ?, first_due = ?, interval_months = ?, lead_days = ?, remind = ?, note = ?, active = ?, has_boleto = ? WHERE id = ?').run(
-        f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, id
+      q('UPDATE recurrences SET title = ?, amount_cents = ?, category_id = ?, first_due = ?, interval_months = ?, lead_days = ?, remind = ?, note = ?, active = ?, has_boleto = ?, supplier_id = ? WHERE id = ?').run(
+        f.title, f.amount, f.categoryId, f.firstDue, f.interval, f.lead, f.remind, f.note, f.active, f.hasBoleto, f.supplierId, id
       );
       if ('assignees' in req.body) setRecurrenceAssignees(id, req.body.assignees);
       if (f.amount !== cur.amount_cents) log(req, 'mudou o valor da tarefa recorrente', 'recurrences', id, f.title, `De ${cur.amount_cents ? money(cur.amount_cents) : 'sem valor'} para ${f.amount ? money(f.amount) : 'sem valor'}`);
@@ -1703,6 +1779,63 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       q('UPDATE tasks SET recurrence_id = NULL WHERE recurrence_id = ?').run(id);
       q('DELETE FROM recurrences WHERE id = ?').run(id);
       log(req, 'excluiu a tarefa recorrente', 'recurrences', null, cur.title);
+    }
+    res.json({ ok: true });
+  });
+
+  // ---------- fornecedores (com a chave PIX guardada) ----------
+
+  function supplierFields(b, current) {
+    const name = text('name' in b ? b.name : current && current.name, 'Nome', 120, true);
+    if (q('SELECT id FROM suppliers WHERE name = ? COLLATE NOCASE AND id <> ?').get(name, current ? current.id : 0)) bad('Já existe um fornecedor com esse nome.');
+    let type = current ? current.pix_type : null;
+    let key = current ? current.pix_key : null;
+    if ('pix_type' in b || 'pix_key' in b) {
+      type = 'pix_type' in b ? b.pix_type || null : type;
+      const raw = 'pix_key' in b ? b.pix_key : key;
+      if (!type) {
+        if (typeof raw === 'string' && raw.trim()) bad('Escolha o tipo da chave PIX.');
+        key = null;
+      } else {
+        key = pixKey(type, raw);
+      }
+    }
+    return {
+      name,
+      type,
+      key,
+      holder: 'pix_holder' in b ? text(b.pix_holder, 'Titular', 120) : current ? current.pix_holder : '',
+      note: 'note' in b ? text(b.note, 'Observação', 2000) : current ? current.note : '',
+    };
+  }
+  const pixText = (type, key) => (key ? `${PIX_TYPES[type]} ${pixLabel(type, key)}` : 'sem PIX');
+
+  api.post('/suppliers', (req, res) => {
+    const f = supplierFields(req.body, null);
+    const id = Number(q('INSERT INTO suppliers (name, pix_type, pix_key, pix_holder, note, created_by) VALUES (?, ?, ?, ?, ?, ?)').run(f.name, f.type, f.key, f.holder, f.note, req.user.id).lastInsertRowid);
+    log(req, 'cadastrou o fornecedor', 'suppliers', id, f.name, `PIX: ${pixText(f.type, f.key)}`);
+    res.status(201).json({ id });
+  });
+
+  api.patch('/suppliers/:id', (req, res) => {
+    const cur = q('SELECT * FROM suppliers WHERE id = ?').get(intId(req.params.id));
+    if (!cur) throw new HttpError(404, 'Fornecedor não encontrado.');
+    const f = supplierFields(req.body, cur);
+    q('UPDATE suppliers SET name = ?, pix_type = ?, pix_key = ?, pix_holder = ?, note = ? WHERE id = ?').run(f.name, f.type, f.key, f.holder, f.note, cur.id);
+    // Trocar a chave muda para onde o dinheiro vai: fica registrado para todos verem, com o antes e o depois.
+    if (f.key !== cur.pix_key || f.type !== cur.pix_type) log(req, 'mudou o PIX do fornecedor', 'suppliers', cur.id, f.name, `De ${pixText(cur.pix_type, cur.pix_key)} para ${pixText(f.type, f.key)}`);
+    else if (f.name !== cur.name || f.holder !== cur.pix_holder) log(req, 'alterou o fornecedor', 'suppliers', cur.id, f.name);
+    res.json({ ok: true });
+  });
+
+  api.delete('/suppliers/:id', (req, res) => {
+    const cur = q('SELECT id, name FROM suppliers WHERE id = ?').get(intId(req.params.id));
+    if (cur) {
+      tx(() => {
+        q('UPDATE recurrences SET supplier_id = NULL WHERE supplier_id = ?').run(cur.id);
+        q('DELETE FROM suppliers WHERE id = ?').run(cur.id);
+        log(req, 'excluiu o fornecedor', 'suppliers', null, cur.name);
+      });
     }
     res.json({ ok: true });
   });

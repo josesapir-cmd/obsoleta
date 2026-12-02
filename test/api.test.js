@@ -913,6 +913,95 @@ test('migração: o que foi lançado no modelo antigo vira pagamento mensal com 
   }
 });
 
+test('fornecedores: chave PIX validada, ligada à recorrência e levada ao lembrete', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-pix-'));
+  const mails = [];
+  const app = createApp({ dbPath: ':memory:', uploadDir: path.join(dir, 'u'), filesDir: path.join(dir, 'f'), admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' }, mailer: async (m) => mails.push(m) });
+  const srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}/api`;
+  const session = () => {
+    let cookie = '';
+    return async (method, p, body) => {
+      const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie }, body: body ? JSON.stringify(body) : undefined });
+      const set = res.headers.get('set-cookie');
+      if (set) cookie = set.split(';')[0];
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+  };
+  try {
+    const ana = session();
+    await ana('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const betoId = (await ana('POST', '/users', { name: 'Beto', email: 'beto@example.com', password: 'senha-do-beto-123' })).body.id;
+    const beto = session();
+    await beto('POST', '/login', { email: 'beto@example.com', password: 'senha-do-beto-123' });
+    const state = async () => (await ana('GET', '/state')).body;
+
+    // chaves inválidas são recusadas com o motivo; válidas são guardadas normalizadas
+    const no = async (body) => (await ana('POST', '/suppliers', { name: 'X', ...body })).status;
+    assert.equal(await no({ pix_type: 'cpf', pix_key: '529.982.247-26' }), 400); // dígito verificador errado
+    assert.equal(await no({ pix_type: 'cpf', pix_key: '111.111.111-11' }), 400);
+    assert.equal(await no({ pix_type: 'cnpj', pix_key: '11.222.333/0001-80' }), 400);
+    assert.equal(await no({ pix_type: 'email', pix_key: 'sem-arroba' }), 400);
+    assert.equal(await no({ pix_type: 'telefone', pix_key: '99999-9999' }), 400); // sem DDD
+    assert.equal(await no({ pix_type: 'aleatoria', pix_key: '123' }), 400);
+    assert.equal(await no({ pix_type: 'boleto', pix_key: '123' }), 400);
+    assert.equal(await no({ pix_key: '11.222.333/0001-81' }), 400); // chave sem tipo
+    assert.equal((await ana('POST', '/suppliers', { pix_type: 'cpf', pix_key: '529.982.247-25' })).status, 400); // sem nome
+
+    const imob = (await ana('POST', '/suppliers', { name: 'Imobiliária Laranjeiras', pix_type: 'cnpj', pix_key: '11.222.333/0001-81', pix_holder: 'Imobiliária Laranjeiras Ltda' })).body.id;
+    assert.equal((await ana('POST', '/suppliers', { name: 'imobiliária laranjeiras' })).status, 400); // nome repetido
+    const cases = [['cpf', '529.982.247-25', '52998224725'], ['email', ' Financeiro@Exemplo.com ', 'financeiro@exemplo.com'], ['telefone', '(21) 99876-5432', '+5521998765432'], ['aleatoria', '123E4567-E89B-12D3-A456-426614174000', '123e4567-e89b-12d3-a456-426614174000']];
+    for (const [type, typed] of cases) assert.equal((await beto('POST', '/suppliers', { name: `Fornecedor ${type}`, pix_type: type, pix_key: typed })).status, 201); // qualquer sócio cadastra
+    const semPix = (await ana('POST', '/suppliers', { name: 'Condomínio do prédio' })).body.id; // fornecedor de boleto, sem PIX
+    let s = await state();
+    assert.equal(s.suppliers.find((x) => x.id === imob).pix_key, '11222333000181');
+    for (const [type, , stored] of cases) assert.equal(s.suppliers.find((x) => x.name === `Fornecedor ${type}`).pix_key, stored);
+    assert.deepEqual([s.suppliers.find((x) => x.id === semPix).pix_type, s.suppliers.find((x) => x.id === semPix).pix_key], [null, null]);
+    assert.equal((await fetch(`${url}/suppliers`, { method: 'POST', headers: { 'X-Requested-With': 'obsoleta' } })).status, 401);
+
+    // recorrência paga por PIX, ligada ao fornecedor
+    const cat = (await ana('POST', '/categories', { name: 'Pagamentos' })).body.id;
+    assert.equal((await ana('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-01-10', supplier_id: 99999 })).status, 400);
+    const rec = (await ana('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-01-10', amount_cents: 600000, assignees: [betoId], has_boleto: false, supplier_id: imob, remind: [3, 0] })).body.id;
+    s = await state();
+    assert.deepEqual([s.recurrences[0].supplier_id, s.recurrences[0].has_boleto], [imob, false]);
+
+    // o lembrete leva a chave e não fala de boleto
+    await app.locals.tick(new Date('2030-01-07T15:00:00Z'));
+    assert.equal(mails[0].subject, 'Aluguel — jan/2030 vence em 3 dias (10/01)');
+    assert.match(mails[0].text, /PIX de Imobiliária Laranjeiras \(CNPJ\): 11\.222\.333\/0001-81 — titular: Imobiliária Laranjeiras Ltda\./);
+    assert.match(mails[0].text, /Pagamentos: registre o pagamento/);
+    assert.doesNotMatch(mails[0].text, /boleto/);
+
+    // trocar a chave fica registrado nas novidades, com o antes e o depois
+    assert.equal((await beto('PATCH', `/suppliers/${imob}`, { pix_type: 'email', pix_key: 'cobranca@imob.example' })).status, 200);
+    assert.equal((await beto('PATCH', `/suppliers/${imob}`, { pix_key: 'outra coisa' })).status, 400); // a nova chave precisa valer para o tipo guardado
+    const feed = (await ana('GET', '/activity')).body;
+    const change = (feed.items || feed).find((a) => a.text === 'mudou o PIX do fornecedor');
+    assert.equal(change.detail, 'De CNPJ 11.222.333/0001-81 para e-mail cobranca@imob.example');
+    assert.equal((await beto('PATCH', `/suppliers/${imob}`, { note: 'Atende das 9h às 18h' })).status, 200); // sem mexer na chave
+    assert.equal((await state()).suppliers.find((x) => x.id === imob).pix_key, 'cobranca@imob.example');
+
+    // tirar o PIX, e avisar no lembrete que a chave falta
+    assert.equal((await ana('PATCH', `/suppliers/${imob}`, { pix_type: '', pix_key: '' })).status, 200);
+    mails.length = 0;
+    await app.locals.tick(new Date('2030-01-10T15:00:00Z'));
+    assert.match(mails[0].text, /a chave ainda não foi cadastrada/);
+
+    // excluir o fornecedor solta a recorrência, que continua existindo
+    assert.equal((await ana('DELETE', `/suppliers/${imob}`)).status, 200);
+    s = await state();
+    assert.equal(s.recurrences.find((r) => r.id === rec).supplier_id, null);
+    assert.equal(s.suppliers.some((x) => x.id === imob), false);
+    assert.equal((await ana('PATCH', `/recurrences/${rec}`, { supplier_id: semPix })).status, 200);
+    assert.equal((await ana('PATCH', `/recurrences/${rec}`, { supplier_id: null })).status, 200);
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
   const ana = client(); // admin
   await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
