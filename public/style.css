@@ -675,6 +675,11 @@ main.payments > .hint.empty { padding: 24px 16px; max-width: 70ch; }
 .pay-paid .linklike { font-size: 13px; padding: 4px 0; }
 .pay-reminders { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
 .pay-reminders h3 { margin: 0; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.pay-comments { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.pay-comments h3 { margin: 0; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.pay-comments .composer { display: flex; flex-direction: column; gap: 8px; }
+.pay-comments .thread { max-height: 360px; }
+.pay-talk { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .pay-reminders ul { list-style: disc; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 
 @media (max-width: 720px) {

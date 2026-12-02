@@ -661,7 +661,9 @@ function mentionSuggest(textarea) {
 
 // ---------- janela do item (leitura + comentários) ----------
 
-function itemDialog({ kind, id, title, details, onEdit, actions }) {
+// Conversa de um item (tarefa, referência): lista de comentários e caixa para escrever, com menções,
+// reações e anexos. Devolve os dois blocos para quem for exibi-los (um modal, o painel de um pagamento).
+function commentThread({ kind, id, onQueue = () => {} }) {
   const list = el('ol', { class: 'thread' });
   let shown = '';
   let paletteFor = null; // comentário com a paleta de emojis aberta
@@ -806,7 +808,7 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
   const queueBox = el('div', { class: 'c-queue' });
   const progress = el('p', { class: 'form-status', role: 'status', hidden: true }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span'));
   const drawQueue = () => {
-    dlg.dataset.pending = String(queue.length);
+    onQueue(queue.length);
     queueBox.replaceChildren(
       ...queue.map((f) =>
         el(
@@ -862,19 +864,7 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send.click();
   });
 
-  const dlg = el(
-    'dialog',
-    { class: 'modal item' },
-    el(
-      'header',
-      { class: 'item-head' },
-      el('h2', null, title),
-      el('div', { class: 'item-actions' }, actions && actions(() => dlg.close()), el('button', { class: 'btn', type: 'button', onclick: () => { dlg.close(); onEdit(); } }, 'Editar')),
-      el('button', { class: 'icon', type: 'button', 'aria-label': 'Fechar', title: 'Fechar', onclick: () => dlg.close() }, '✕')
-    ),
-    typeof details === 'function' ? details(() => dlg.close()) : details,
-    el('h3', null, 'Comentários'),
-    list,
+  const form =
     el(
       'form',
       {
@@ -928,27 +918,59 @@ function itemDialog({ kind, id, title, details, onEdit, actions }) {
         el('span', { class: 'spacer' }),
         send
       )
-    )
+    );
+  const liveLoad = () => load(true);
+  liveListeners.add(liveLoad);
+  return {
+    list,
+    form,
+    load,
+    addFiles: addToQueue,
+    hasDraft: () => queue.length > 0 || !!input.value.trim(),
+    dispose: () => liveListeners.delete(liveLoad),
+  };
+}
+
+function itemDialog({ kind, id, title, details, onEdit, actions }) {
+  const thread = commentThread({
+    kind,
+    id,
+    onQueue: (n) => {
+      dlg.dataset.pending = String(n);
+    },
+  });
+  const dlg = el(
+    'dialog',
+    { class: 'modal item' },
+    el(
+      'header',
+      { class: 'item-head' },
+      el('h2', null, title),
+      el('div', { class: 'item-actions' }, actions && actions(() => dlg.close()), el('button', { class: 'btn', type: 'button', onclick: () => { dlg.close(); onEdit(); } }, 'Editar')),
+      el('button', { class: 'icon', type: 'button', 'aria-label': 'Fechar', title: 'Fechar', onclick: () => dlg.close() }, '✕')
+    ),
+    typeof details === 'function' ? details(() => dlg.close()) : details,
+    el('h3', null, 'Comentários'),
+    thread.list,
+    thread.form
   );
   // Arrastar arquivos para qualquer ponto da janela também anexa.
   dlg.addEventListener('dragover', (e) => hasFiles(e) && e.preventDefault());
   dlg.addEventListener('drop', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
-    addToQueue(e.dataTransfer.files);
+    thread.addFiles(e.dataTransfer.files);
   });
-  const timer = setInterval(load, 20000);
-  const liveLoad = () => load(true);
-  liveListeners.add(liveLoad);
+  const timer = setInterval(() => thread.load(), 20000);
   dlg.addEventListener('close', () => {
     clearInterval(timer);
-    liveListeners.delete(liveLoad);
+    thread.dispose();
     dlg.remove();
     refresh(true);
   });
   document.body.append(dlg);
   dlg.showModal();
-  load();
+  thread.load();
   api('POST', '/comments/seen', { kind, id }).catch(() => {});
 }
 
@@ -1110,7 +1132,7 @@ function mentionsDialog() {
     const item = (m.kind === 'task' ? state.tasks : state.refs).find((x) => x.id === m.target_id);
     dlg.close();
     if (!item) return toast('Esse item não existe mais.');
-    if (m.kind === 'task') taskView(item);
+    if (m.kind === 'task') item.recurrence_id != null ? openPayment(item, true) : taskView(item);
     else refView(item);
   };
   const dlg = el(
@@ -2333,7 +2355,7 @@ function revealPanel() {
   });
 }
 
-function openPayment(t) {
+function openPayment(t, toComments = false) {
   view = 'ledger';
   finUi.area = 'payments';
   finUi.selected = `t:${t.id}`;
@@ -2341,7 +2363,78 @@ function openPayment(t) {
   if (at < -1 || at > 2) finUi.offset += at; // traz o mês do pagamento para a janela visível
   history.replaceState(null, '', '#pagamentos');
   render();
-  revealPanel();
+  if (!toComments) return revealPanel();
+  requestAnimationFrame(() => {
+    const c = root.querySelector('.pay-comments');
+    if (c) c.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+}
+
+// Conversa de cada pagamento aberto no painel (a mesma da tarefa do mês). O bloco é criado uma vez e
+// reaproveitado a cada redesenho da tela, para não perder o que está sendo escrito.
+const payThreads = new Map();
+function prunePaymentThreads(keepId = null, all = false) {
+  for (const [id, th] of payThreads) {
+    if (!all && (id === keepId || th.hasDraft())) continue; // rascunho não enviado sobrevive à troca de mês
+    th.dispose();
+    payThreads.delete(id);
+  }
+}
+
+function paymentThread(t) {
+  prunePaymentThreads(t.id);
+  let th = payThreads.get(t.id);
+  if (!th) {
+    const thread = commentThread({ kind: 'task', id: t.id });
+    const node = el(
+      'section',
+      {
+        class: 'pay-comments',
+        'aria-label': 'Comentários',
+        // Arquivo solto aqui vai para o comentário, não para boleto ou comprovante.
+        ondragover: (ev) => hasFiles(ev) && ev.preventDefault(),
+        ondrop: (ev) => {
+          if (!hasFiles(ev)) return;
+          ev.preventDefault();
+          thread.addFiles(ev.dataTransfer.files);
+        },
+      },
+      el('h3', null, 'Comentários'),
+      thread.list,
+      thread.form
+    );
+    // Menções contam como vistas quando a conversa aparece de fato na tela.
+    let watcher = null;
+    const watch = () => {
+      if (watcher) watcher.disconnect();
+      watcher = new IntersectionObserver((entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        watcher.disconnect();
+        api('POST', '/comments/seen', { kind: 'task', id: t.id })
+          .then(() => state.mentions.some((m) => m.kind === 'task' && m.target_id === t.id) && refresh(true))
+          .catch(() => {});
+      });
+      watcher.observe(node);
+    };
+    th = {
+      ...thread,
+      node,
+      count: t.comments,
+      watch,
+      dispose: () => {
+        if (watcher) watcher.disconnect();
+        thread.dispose();
+      },
+    };
+    payThreads.set(t.id, th);
+    thread.load(true);
+    watch();
+  } else if (th.count !== t.comments) {
+    th.count = t.comments;
+    th.load(true);
+    th.watch();
+  }
+  return th.node;
 }
 
 function finSwitch() {
@@ -2663,7 +2756,7 @@ function paymentPanel(sel) {
     'aside',
     { class: 'pay-panel', 'aria-label': 'Pagamento selecionado', ...paymentDrop(sel) },
     head(t.title, [t.due_date ? `Vence em ${fmtDate(t.due_date)}` : 'Sem vencimento', `responsável: ${names || 'ninguém'}`].join(' · ')),
-    el('button', { class: 'linklike pay-open-task', type: 'button', onclick: () => taskView(t) }, t.comments ? `Ver tarefa e comentários (${t.comments})` : 'Ver tarefa e comentar'),
+    el('button', { class: 'linklike pay-open-task', type: 'button', title: 'Descrição, dependências e edição da tarefa deste mês', onclick: () => taskView(t) }, 'Abrir a tarefa deste mês'),
     !paid &&
       el(
         'details',
@@ -2731,7 +2824,8 @@ function paymentPanel(sel) {
       ),
       step(docsOf(t, 'comprovante').length > 0, 'Comprovante', docSlot(t, 'comprovante', paid ? (paid.bare ? '' : 'Falta o comprovante deste pagamento.') : 'Pode ser anexado junto com o registro do pagamento ou depois.'))
     ),
-    el('div', { class: 'pay-reminders' }, el('h3', null, 'Lembretes por e-mail'), el('ul', null, reminderLines(t, r, paid).map((line) => el('li', null, line))))
+    el('div', { class: 'pay-reminders' }, el('h3', null, 'Lembretes por e-mail'), el('ul', null, reminderLines(t, r, paid).map((line) => el('li', null, line)))),
+    paymentThread(t)
   );
 }
 
@@ -2778,7 +2872,14 @@ function paymentsView() {
       el('span', { class: 'pay-status' }, TONES[c.tone]),
       el('span', { class: 'pay-amount' }, amount ? money(amount) : 'sem valor'),
       t && !paid && t.due_date && el('span', { class: 'pay-due' }, `vence ${dayMonth(t.due_date)}`),
-      t && el('span', { class: 'pay-docs' }, (r.has_boleto || docsOf(t, 'boleto').length > 0) && pill(docsOf(t, 'boleto').length > 0, 'boleto'), pill(docsOf(t, 'comprovante').length > 0, 'comprovante'))
+      t &&
+        el(
+          'span',
+          { class: 'pay-docs' },
+          (r.has_boleto || docsOf(t, 'boleto').length > 0) && pill(docsOf(t, 'boleto').length > 0, 'boleto'),
+          pill(docsOf(t, 'comprovante').length > 0, 'comprovante'),
+          t.comments > 0 && el('span', { class: 'pay-talk', title: `${t.comments} comentário(s)` }, `💬 ${t.comments}`)
+        )
     );
   };
 
@@ -4254,12 +4355,16 @@ function loginView() {
 function render() {
   if (!me) {
     disconnectLive();
+    prunePaymentThreads(null, true); // nada de uma sessão passa para a próxima pessoa que entrar
+    finUi.selected = null;
+    finUi.draft = null;
     for (const d of document.querySelectorAll('dialog')) d.remove();
     root.replaceChildren(loginView());
     return;
   }
   if (!state) return;
   if (view === 'people' && !me.is_admin) view = 'tasks';
+  if (view !== 'ledger' || finUi.area !== 'payments') prunePaymentThreads();
   const boardScroll = root.querySelector('.board');
   const scrollLeft = boardScroll ? boardScroll.scrollLeft : 0;
   // Se a pessoa está digitando uma nova tarefa, o texto sobrevive ao redesenho da tela.
@@ -4342,6 +4447,8 @@ function render() {
   // No celular as abas rolam para o lado: garante que a aba atual esteja à vista.
   const current = root.querySelector('.tab.on');
   if (current && current.scrollIntoView) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  // A conversa do pagamento é o mesmo bloco de antes do redesenho: quem estava escrevendo continua.
+  if (typed && typed.isConnected && typed !== document.activeElement && typed.closest('.pay-comments') && !document.querySelector('dialog[open]')) typed.focus();
   if (focusCat != null) {
     const q = root.querySelector(`.column[data-cat="${focusCat}"] .quick`);
     if (q) q.focus();
