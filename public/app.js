@@ -2425,6 +2425,106 @@ function docSlot(t, kind, hint) {
   );
 }
 
+// Arquivos soltos em cima de um mês (na grade ou no painel, fora dos espaços de boleto e comprovante):
+// pergunta de que tipo são e anexa. Se o mês ainda não foi aberto, abre antes.
+const guessDocKind = (name, fallback) => (/boleto|fatura|cobran/i.test(name) ? 'boleto' : /comprov|recibo|pix|pagamento|transfer/i.test(name) ? 'comprovante' : fallback);
+const DOC_KINDS = [['boleto', 'Boleto'], ['comprovante', 'Comprovante']];
+
+function dropOnPayment(cell, list) {
+  const files = [...list];
+  if (!files.length) return;
+  const { rec: r, task: t } = cell;
+  finUi.selected = cell.key;
+  render();
+  const title = t ? t.title : `${r.title} — ${ymLabel(cell.due.slice(0, 7))}`;
+  // Palpite: enquanto falta o boleto de um mês em aberto, é boleto; depois disso, comprovante.
+  const fallback = r && r.has_boleto && !(t && (docsOf(t, 'boleto').length || paidInfo(t))) ? 'boleto' : 'comprovante';
+  const kinds = files.map((f) => guessDocKind(f.name, fallback));
+  const send = async (chosen) => {
+    dlg.close();
+    try {
+      const id = t ? t.id : (await api('POST', `/recurrences/${r.id}/open`, { due: cell.due })).id;
+      finUi.selected = `t:${id}`;
+      for (const [kind] of DOC_KINDS) {
+        const part = files.filter((_, i) => chosen[i] === kind);
+        if (part.length) await sendFiles(`/payments/${id}/files?kind=${kind}`, part);
+      }
+    } catch (e) {
+      toast(e.message);
+      await refresh(true);
+    }
+  };
+  const one = files.length === 1;
+  const dlg = el(
+    'dialog',
+    { class: 'modal doc-ask' },
+    el('h2', null, one ? 'Que documento é este?' : 'Que documentos são estes?'),
+    el('p', null, one ? el('strong', null, files[0].name) : `${files.length} arquivos`, ` para ${title}.`, !t && ' Este mês ainda não foi aberto: será aberto ao anexar.'),
+    !one &&
+      el(
+        'ul',
+        null,
+        files.map((f, i) => {
+          const seg = el(
+            'div',
+            { class: 'seg small', role: 'group', 'aria-label': `Tipo de ${f.name}` },
+            DOC_KINDS.map(([kind, label]) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: kinds[i] === kind ? 'on' : null,
+                  'aria-pressed': String(kinds[i] === kind),
+                  onclick: () => {
+                    kinds[i] = kind;
+                    [...seg.children].forEach((b, k) => {
+                      b.classList.toggle('on', DOC_KINDS[k][0] === kind);
+                      b.setAttribute('aria-pressed', String(DOC_KINDS[k][0] === kind));
+                    });
+                  },
+                },
+                label
+              )
+            )
+          );
+          return el('li', null, el('span', null, f.name), seg);
+        })
+      ),
+    el(
+      'div',
+      { class: 'modal-actions' },
+      el('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, 'Cancelar'),
+      el('span', { class: 'spacer' }),
+      one
+        ? DOC_KINDS.map(([kind, label]) => el('button', { class: `btn${kind === kinds[0] ? ' primary' : ''}`, type: 'button', autofocus: kind === kinds[0], onclick: () => send([kind]) }, label))
+        : el('button', { class: 'btn primary', type: 'button', autofocus: true, onclick: () => send(kinds) }, `Anexar ${files.length} arquivos`)
+    )
+  );
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+// Torna um elemento (mês da grade, painel) um alvo para soltar arquivos.
+const paymentDrop = (cell) => ({
+  ondragover: (ev) => {
+    if (!hasFiles(ev)) return;
+    // Sobre um espaço de boleto ou comprovante, quem recebe é o espaço (sem pergunta).
+    if (ev.defaultPrevented) return ev.currentTarget.classList.remove('drop-here');
+    ev.preventDefault();
+    ev.currentTarget.classList.add('drop-here');
+  },
+  ondragleave: (ev) => {
+    if (!ev.currentTarget.contains(ev.relatedTarget)) ev.currentTarget.classList.remove('drop-here');
+  },
+  ondrop: (ev) => {
+    ev.currentTarget.classList.remove('drop-here');
+    if (!hasFiles(ev) || ev.defaultPrevented) return; // já tratado por um espaço de documento
+    ev.preventDefault();
+    dropOnPayment(cell, ev.dataTransfer.files);
+  },
+});
+
 // O que a pessoa digitou no painel sobrevive ao redesenho da tela (até mudar de mês ou o mês mudar).
 function payDraft(t) {
   const base = `${t.id}|${t.amount_cents}|${t.due_date}`;
@@ -2471,7 +2571,7 @@ function paymentPanel(sel) {
     const future = sel.tone === 'previsto';
     return el(
       'aside',
-      { class: 'pay-panel', 'aria-label': 'Pagamento selecionado' },
+      { class: 'pay-panel', 'aria-label': 'Pagamento selecionado', ...paymentDrop(sel) },
       head(`${r.title} — ${ymLabel(sel.due.slice(0, 7))}`, `Vencimento em ${fmtDate(sel.due)}`),
       el(
         'p',
@@ -2561,7 +2661,7 @@ function paymentPanel(sel) {
 
   return el(
     'aside',
-    { class: 'pay-panel', 'aria-label': 'Pagamento selecionado' },
+    { class: 'pay-panel', 'aria-label': 'Pagamento selecionado', ...paymentDrop(sel) },
     head(t.title, [t.due_date ? `Vence em ${fmtDate(t.due_date)}` : 'Sem vencimento', `responsável: ${names || 'ninguém'}`].join(' · ')),
     el('button', { class: 'linklike pay-open-task', type: 'button', onclick: () => taskView(t) }, t.comments ? `Ver tarefa e comentários (${t.comments})` : 'Ver tarefa e comentar'),
     !paid &&
@@ -2668,6 +2768,7 @@ function paymentsView() {
         type: 'button',
         'aria-pressed': String(!!sel && sel.key === c.key),
         'aria-label': `${r.title}, ${ymLabel(ym)}: ${TONES[c.tone]}`,
+        ...paymentDrop(c),
         onclick: () => {
           finUi.selected = c.key;
           render();
@@ -2744,7 +2845,7 @@ function paymentsView() {
                 months.map((ym, i) => cell(r, ym, i))
               )
             ),
-            el('p', { class: 'pay-legend hint' }, 'Em cada mês: a situação, o valor e os documentos. ', pill(true, 'boleto'), ' anexado ', pill(false, 'boleto'), ' falta')
+            el('p', { class: 'pay-legend hint' }, 'Em cada mês: a situação, o valor e os documentos. ', pill(true, 'boleto'), ' anexado ', pill(false, 'boleto'), ' falta', el('span', { class: 'pay-drop-tip' }, ' · No computador, arraste o boleto ou o comprovante para cima do mês.'))
           ),
           paymentPanel(sel)
         )

@@ -631,6 +631,15 @@ main.payments > .hint.empty { padding: 24px 16px; max-width: 70ch; }
 .pay-pill { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px dashed #8a8277; color: var(--muted); white-space: nowrap; }
 .pay-pill.on { background: var(--ink); color: var(--paper); border: 1px solid var(--ink); }
 .pay-legend { padding: 12px 14px; border-top: 1px solid var(--line); font-size: 12px; }
+.pay-cell.drop-here, .pay-cell.drop-here:hover, .pay-panel.drop-here { outline: 2px dashed var(--accent); outline-offset: 2px; box-shadow: none; }
+.pay-cell.drop-here > * { pointer-events: none; }
+@media (hover: none) { .pay-drop-tip { display: none; } }
+.seg.small button { padding: 4px 10px; min-height: 0; font-size: 13px; }
+.doc-ask > p { overflow-wrap: anywhere; }
+.doc-ask ul { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; max-height: 50vh; overflow-y: auto; }
+.doc-ask li { display: flex; align-items: center; gap: 10px; }
+.doc-ask li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.doc-ask .seg { flex: none; }
 
 .pay-panel { flex: 1 1 380px; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 14px; scroll-margin-top: 12px; }
 .pay-panel-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
