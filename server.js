@@ -294,6 +294,46 @@ function fileName(v) {
   return s;
 }
 
+// Extensão de um arquivo guardado. O conteúdo manda quando é inequívoco (um PDF é PDF mesmo que o
+// nome diga outra coisa); para o resto vale a extensão do nome, se parecer uma (tem ao menos uma letra).
+const nameExt = (name) => {
+  const m = /\.([a-z0-9]{1,5})$/i.exec(name || '');
+  return m && /[a-z]/i.test(m[1]) ? m[1].toLowerCase() : '';
+};
+function sniffExt(file) {
+  let buf;
+  try {
+    const fd = fs.openSync(file, 'r');
+    buf = Buffer.alloc(65536);
+    buf = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0));
+    fs.closeSync(fd);
+  } catch {
+    return null;
+  }
+  const head = buf.subarray(0, 16);
+  if (head.subarray(0, 5).toString('latin1') === '%PDF-') return ['pdf'];
+  if (head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return ['png'];
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return ['jpg', 'jpeg'];
+  if (head.subarray(0, 4).toString('latin1') === 'GIF8') return ['gif'];
+  if (head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return ['webp'];
+  if (head.subarray(0, 4).toString('latin1') === 'PK\x03\x04') {
+    const txt = buf.toString('latin1');
+    if (txt.includes('word/')) return ['docx', 'docm', 'dotx'];
+    if (txt.includes('xl/')) return ['xlsx', 'xlsm', 'xltx'];
+    if (txt.includes('ppt/')) return ['pptx', 'ppsx', 'potx'];
+    if (txt.includes('application/vnd.oasis.opendocument.text')) return ['odt'];
+    if (txt.includes('application/vnd.oasis.opendocument.spreadsheet')) return ['ods'];
+    if (txt.includes('application/vnd.oasis.opendocument.presentation')) return ['odp'];
+  }
+  return null; // zip genérico, texto, formatos antigos do Office: fica a extensão do nome
+}
+function fileExt(file, name) {
+  const fromName = nameExt(name);
+  const sniffed = sniffExt(file);
+  if (!sniffed) return fromName;
+  return sniffed.includes(fromName) ? fromName : sniffed[0];
+}
+
 // Cabeçalho de uma entrada de arquivo .tar (formato ustar), para o backup.
 function tarHeader(name, size, mtimeMs) {
   const b = Buffer.alloc(512);
@@ -632,6 +672,15 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       db.exec('COMMIT');
       console.log(`Migração: ${legacy.length} comprovante(s) movido(s) para os pagamentos mensais.`);
     }
+  }
+
+  // Arquivos guardam a extensão à parte do nome: renomear (até tirando o ".pdf") não estraga o download.
+  if (!db.prepare('PRAGMA table_info(files)').all().some((c) => c.name === 'ext')) db.exec('ALTER TABLE files ADD COLUMN ext TEXT');
+  {
+    const pending = db.prepare('SELECT id, name, filename FROM files WHERE ext IS NULL').all();
+    for (const f of pending) db.prepare('UPDATE files SET ext = ? WHERE id = ?').run(fileExt(path.join(filesDir, f.filename), f.name), f.id);
+    const fixed = pending.filter((f) => db.prepare('SELECT ext FROM files WHERE id = ?').get(f.id).ext && !nameExt(f.name)).length;
+    if (fixed) console.log(`Migração: ${fixed} arquivo(s) sem extensão no nome voltam a baixar com a extensão certa.`);
   }
 
   // Migração: Instagram das casas da pesquisa de cardápios.
@@ -1066,7 +1115,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       expenses: q('SELECT id, date, description, amount_cents, paid_by, note, settled_at, created_by FROM expenses ORDER BY date DESC, id DESC')
         .all()
         .map((e) => ({ ...e, files: receipts.get(e.id) || [] })),
-      files: q('SELECT id, folder_id, name, size, uploaded_by, created_at FROM files ORDER BY name COLLATE NOCASE').all(),
+      files: q('SELECT id, folder_id, name, ext, size, uploaded_by, created_at FROM files ORDER BY name COLLATE NOCASE').all(),
       refs: q(
         `SELECT id, theme_id, title, url, note, created_by, preview_title, preview_desc, preview_image, preview_site
          FROM refs ORDER BY title COLLATE NOCASE`
@@ -1481,18 +1530,20 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     return { name, stored, size };
   }
 
+  // f.ext (só os arquivos da aba Arquivos têm) é a extensão verdadeira; o nome mostrado pode não tê-la.
   function sendStored(req, res, f) {
     if (!f) throw new HttpError(404, 'Arquivo não encontrado.');
-    const ext = f.name.includes('.') ? f.name.split('.').pop().toLowerCase() : '';
+    const ext = f.ext != null ? f.ext : f.name.includes('.') ? f.name.split('.').pop().toLowerCase() : '';
+    const name = ext && !f.name.toLowerCase().endsWith(`.${ext}`) ? `${f.name}.${ext}` : f.name;
     const inline = Object.hasOwn(INLINE_TYPES, ext) && req.query.download === undefined;
-    const ascii = f.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+    const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
     res.sendFile(
       f.filename,
       {
         root: filesDir,
         headers: {
           'Content-Type': inline ? INLINE_TYPES[ext] : 'application/octet-stream',
-          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
           'Cache-Control': 'private, no-cache',
         },
       },
@@ -1505,13 +1556,13 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   api.post('/folders/:id/files', async (req, res) => {
     const folder = folderId(req.params.id);
     const { name, stored, size } = await receiveUpload(req);
-    const r = q('INSERT INTO files (folder_id, name, filename, size, uploaded_by) VALUES (?, ?, ?, ?, ?)').run(folder, name, stored, size, req.user.id);
+    const r = q('INSERT INTO files (folder_id, name, ext, filename, size, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)').run(folder, name, fileExt(path.join(filesDir, stored), name), stored, size, req.user.id);
     log(req, 'enviou o arquivo', 'files', Number(r.lastInsertRowid), name, `Na pasta ${q('SELECT name FROM folders WHERE id = ?').get(folder).name}`);
     res.status(201).json({ id: Number(r.lastInsertRowid) });
   });
 
   api.get('/files/:id', (req, res) => {
-    sendStored(req, res, q('SELECT name, filename FROM files WHERE id = ?').get(intId(req.params.id)));
+    sendStored(req, res, q('SELECT name, ext, filename FROM files WHERE id = ?').get(intId(req.params.id)));
   });
 
   api.patch('/files/:id', (req, res) => {

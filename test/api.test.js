@@ -1002,6 +1002,71 @@ test('fornecedores: chave PIX validada, ligada à recorrência e levada ao lembr
   }
 });
 
+test('arquivos: renomear tirando a extensão não estraga o download', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-ext-'));
+  const opts = { dbPath: path.join(dir, 'db.sqlite'), uploadDir: path.join(dir, 'u'), filesDir: path.join(dir, 'f'), admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' } };
+  let app = createApp(opts);
+  let srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  let url = `http://127.0.0.1:${srv.address().port}/api`;
+  let cookie = '';
+  const call = async (method, p, body, headers = {}) => {
+    const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie, ...headers }, body: Buffer.isBuffer(body) ? body : body ? JSON.stringify(body) : undefined });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return res;
+  };
+  const up = async (folder, name, body) => (await (await call('POST', `/folders/${folder}/files`, body, { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name) })).json()).id;
+  const disp = async (id, q = '') => (await call('GET', `/files/${id}${q}`)).headers;
+  try {
+    await call('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const folder = (await (await call('POST', '/folders', { name: 'Contratos' })).json()).id;
+    const pdf = await up(folder, 'Contrato de locação.pdf', Buffer.from('%PDF-1.7 contrato'));
+    const docx = await up(folder, 'minuta.docx', Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.from('....[Content_Types].xml....word/document.xml')]));
+    const csv = await up(folder, 'notas.csv', Buffer.from('a;b\n1;2'));
+    const solto = await up(folder, 'LEIAME', Buffer.from('texto'));
+    const state = async () => (await (await call('GET', '/state')).json()).files;
+    let files = await state();
+    const ext = (id) => files.find((f) => f.id === id).ext;
+    assert.deepEqual([ext(pdf), ext(docx), ext(csv), ext(solto)], ['pdf', 'docx', 'csv', '']);
+
+    // tirar o .pdf do nome: o nome mostrado fica sem, o download continua sendo um PDF
+    assert.equal((await call('PATCH', `/files/${pdf}`, { name: 'Contrato de locação' })).status, 200);
+    files = await state();
+    assert.deepEqual([files.find((f) => f.id === pdf).name, ext(pdf)], ['Contrato de locação', 'pdf']);
+    let h = await disp(pdf);
+    assert.equal(h.get('content-type'), 'application/pdf'); // continua abrindo no navegador
+    assert.match(h.get('content-disposition'), /^inline; .*filename\*=UTF-8''Contrato%20de%20loca%C3%A7%C3%A3o\.pdf$/);
+    h = await disp(pdf, '?download');
+    assert.match(h.get('content-disposition'), /^attachment; filename="Contrato de loca__o\.pdf"/);
+
+    // nome com outra "extensão" ou com ponto no meio: a verdadeira vai no fim, sem duplicar a que já está lá
+    await call('PATCH', `/files/${docx}`, { name: 'minuta v2.1' });
+    assert.match((await disp(docx)).get('content-disposition'), /filename="minuta v2\.1\.docx"/);
+    await call('PATCH', `/files/${docx}`, { name: 'minuta.DOCX' });
+    assert.match((await disp(docx)).get('content-disposition'), /filename="minuta\.DOCX"/);
+    await call('PATCH', `/files/${pdf}`, { name: 'contrato.docx' }); // trocar a extensão no nome não muda o tipo do arquivo
+    assert.match((await disp(pdf)).get('content-disposition'), /filename="contrato\.docx\.pdf"/);
+    assert.match((await disp(solto)).get('content-disposition'), /filename="LEIAME"/); // sem extensão conhecida, nada é inventado
+
+    // arquivos que já tinham perdido a extensão antes desta versão voltam a baixar certo
+    srv.close();
+    app.locals.db.exec(`UPDATE files SET ext = NULL; UPDATE files SET name = 'Contrato sem extensão' WHERE id = ${pdf}; UPDATE files SET name = 'notas' WHERE id = ${csv}`);
+    app.locals.db.close();
+    app = createApp(opts);
+    srv = app.listen(0);
+    await new Promise((r) => srv.once('listening', r));
+    url = `http://127.0.0.1:${srv.address().port}/api`;
+    files = await state();
+    assert.deepEqual([ext(pdf), ext(csv)], ['pdf', '']); // o PDF é reconhecido pelo conteúdo; o CSV, sem pista, fica sem
+    assert.match((await disp(pdf)).get('content-disposition'), /filename\*=UTF-8''Contrato%20sem%20extens%C3%A3o\.pdf$/);
+  } finally {
+    srv.close();
+    try { app.locals.db.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
   const ana = client(); // admin
   await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });

@@ -2064,7 +2064,7 @@ function fileDialog(f) {
   formDialog({
     title: 'Editar arquivo',
     fields: [
-      { name: 'name', label: 'Nome', value: f.name, required: true, hint: 'Mantenha a extensão (.pdf, .docx…) para o arquivo abrir corretamente.' },
+      { name: 'name', label: 'Nome', value: f.name, required: true, hint: f.ext ? `Pode tirar o .${f.ext} do nome se quiser: o arquivo continua sendo baixado como .${f.ext}.` : null },
       { name: 'folder_id', label: 'Pasta', type: 'select', numeric: true, value: f.folder_id, options: state.folders.map((d) => [d.id, d.name]) },
     ],
     onSubmit: (v) => api('PATCH', `/files/${f.id}`, v),
@@ -2099,7 +2099,7 @@ function folderDialog(folder) {
 }
 
 function fileRow(f) {
-  const ext = f.name.includes('.') ? f.name.split('.').pop().slice(0, 4).toUpperCase() : '—';
+  const ext = f.ext ? f.ext.slice(0, 4).toUpperCase() : '—'; // a extensão guardada, não a do nome (que pode ter sido tirada)
   const by = userById(f.uploaded_by);
   return el(
     'li',
