@@ -2582,6 +2582,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   }
 
   // "@Nome Completo" de uma pessoa ativa vira menção. Nomes mais longos têm prioridade.
+  // "@todos" menciona todas as pessoas ativas (quem escreveu fica de fora na hora de gravar).
   function mentionedUsers(body) {
     const users = q('SELECT id, name FROM users WHERE active = 1').all().sort((a, b) => b.name.length - a.name.length);
     const lower = body.toLowerCase();
@@ -2594,6 +2595,9 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       if (u) {
         found.add(u.id);
         i += u.name.length;
+      } else if (lower.startsWith('todos', i + 1) && !WORD.test(body[i + 6] || '')) {
+        for (const x of users) found.add(x.id);
+        i += 5;
       }
     }
     return found;

@@ -557,6 +557,9 @@ function mentionRanges(text) {
     if (u) {
       out.push({ start: i, end: i + 1 + u.name.length, user: u });
       i += u.name.length;
+    } else if (lower.startsWith('todos', i + 1) && !WORD.test(text[i + 6] || '')) {
+      out.push({ start: i, end: i + 6, all: true });
+      i += 5;
     }
   }
   return out;
@@ -579,7 +582,7 @@ function richText(text) {
   let last = 0;
   for (const r of mentionRanges(text)) {
     out.push(...linkify(text.slice(last, r.start)));
-    out.push(el('span', { class: `mention${r.user.id === me.id ? ' me' : ''}` }, `@${r.user.name}`));
+    out.push(r.all ? el('span', { class: 'mention me', title: 'Todos os sócios' }, '@todos') : el('span', { class: `mention${r.user.id === me.id ? ' me' : ''}` }, `@${r.user.name}`));
     last = r.end;
   }
   out.push(...linkify(text.slice(last)));
@@ -597,7 +600,7 @@ function mentionSuggest(textarea) {
   let start = -1;
   const pick = (u) => {
     const v = textarea.value;
-    const head = `${v.slice(0, start)}@${u.name} `;
+    const head = `${v.slice(0, start)}@${u.all ? 'todos' : u.name} `;
     textarea.value = head + v.slice(textarea.selectionStart);
     textarea.setSelectionRange(head.length, head.length);
     box.hidden = true;
@@ -617,8 +620,8 @@ function mentionSuggest(textarea) {
               pick(u);
             },
           },
-          avatar(u.id),
-          u.name
+          u.all ? el('span', { class: 'avatar av-all', 'aria-hidden': 'true' }, '@') : avatar(u.id),
+          u.all ? el('span', null, 'todos', el('span', { class: 'hint' }, ' · avisa todos os sócios')) : u.name
         )
       )
     );
@@ -633,6 +636,7 @@ function mentionSuggest(textarea) {
     start = before.length - m[2].length - 1;
     const query = m[2].toLowerCase();
     items = state.users.filter((u) => u.active && u.id !== me.id && u.name.toLowerCase().split(/\s+/).some((part) => part.startsWith(query)));
+    if ('todos'.startsWith(query)) items.unshift({ all: true, name: 'todos' });
     idx = 0;
     box.hidden = items.length === 0;
     draw();

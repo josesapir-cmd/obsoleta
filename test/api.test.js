@@ -1147,6 +1147,36 @@ test('pagamentos avulsos: lançar com fornecedor e vencimento, documentos, conta
   }
 });
 
+test('@todos menciona todas as pessoas ativas, menos quem escreveu', async () => {
+  const ana = client();
+  await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
+  const users = (await ana('GET', '/users')).body;
+  const active = users.filter((u) => u.active).map((u) => u.id);
+  const cat = (await ana('POST', '/categories', { name: 'Avisos' })).body.id;
+  const task = (await ana('POST', '/tasks', { category_id: cat, title: 'Reunião de sócios' })).body.id;
+  const unseen = async (who) => (await who('GET', '/state')).body.mentions.filter((m) => m.kind === 'task' && m.target_id === task).length;
+
+  await ana('POST', '/comments', { kind: 'task', id: task, body: 'Pessoal, reunião amanhã às 10h. @todos' });
+  const others = [];
+  for (const u of users.filter((x) => x.active && x.email !== 'ana@example.com')) {
+    const c = client();
+    const pw = { 'dora@example.com': 'senha-da-dora-123' }[u.email];
+    if (!pw) continue;
+    await c('POST', '/login', { email: u.email, password: pw });
+    others.push(c);
+  }
+  assert.ok(others.length >= 1 && active.length >= 2);
+  for (const c of others) assert.equal(await unseen(c), 1);
+  assert.equal(await unseen(ana), 0); // quem escreveu não se menciona
+
+  // "@todosnoite" e e-mails não contam; "@Todos," conta
+  await ana('POST', '/comments', { kind: 'task', id: task, body: 'escreva para contato@todos.com ou @todosnoite' });
+  for (const c of others) assert.equal(await unseen(c), 1);
+  await others[0]('POST', '/comments/seen', { kind: 'task', id: task });
+  await ana('POST', '/comments', { kind: 'task', id: task, body: 'Ok, @Todos, confirmado.' });
+  assert.equal(await unseen(others[0]), 1);
+});
+
 test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
   const ana = client(); // admin
   await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
