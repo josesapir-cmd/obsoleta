@@ -5,6 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
+const votacao = require('./votacao');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { DatabaseSync } = require('node:sqlite');
@@ -355,8 +356,10 @@ function tarHeader(name, size, mtimeMs) {
 
 // ---------- app ----------
 
-function createApp({ dbPath, uploadDir, filesDir, production = false, admin, previewAllowPrivate = false, appOrigin, mailer = null, timeZone = 'America/Sao_Paulo' } = {}) {
+function createApp({ dbPath, uploadDir, filesDir, production = false, admin, previewAllowPrivate = false, appOrigin, mailer = null, timeZone = 'America/Sao_Paulo', pollsDir = path.join(__dirname, 'votacao'), now = () => Date.now() } = {}) {
   if (!uploadDir || !filesDir) throw new Error('uploadDir e filesDir são obrigatórios.');
+  // Rodadas de votação: lidas e conferidas na partida; um arquivo com erro impede o app de subir.
+  const rounds = votacao.loadRounds(pollsDir);
   fs.mkdirSync(uploadDir, { recursive: true });
   fs.mkdirSync(filesDir, { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -689,6 +692,30 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (fixed) console.log(`Migração: ${fixed} arquivo(s) sem extensão no nome voltam a baixar com a extensão certa.`);
   }
 
+  // Votação dos sócios: voto atual (um por sócio em cada questão, garantido pela chave) e histórico
+  // de cada vez que alguém votou ou mudou o voto. Quem não tem "vota" não vota nem conta no quórum.
+  if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'vota')) db.exec('ALTER TABLE users ADD COLUMN vota INTEGER NOT NULL DEFAULT 1');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS poll_votes (
+      round_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      choices TEXT NOT NULL,
+      comment TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (round_id, question_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS poll_vote_history (
+      id INTEGER PRIMARY KEY,
+      round_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      choices TEXT NOT NULL,
+      comment TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+  `);
+
   // Comentários em PDFs da aba Arquivos guardam a página a que se referem.
   if (!db.prepare('PRAGMA table_info(comments)').all().some((c) => c.name === 'page')) db.exec('ALTER TABLE comments ADD COLUMN page INTEGER');
 
@@ -867,7 +894,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     res.set('Set-Cookie', `sid=${token}; Max-Age=${SESSION_DAYS * 86400}; ${cookieOpts}`);
   }
 
-  const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, is_admin: !!u.is_admin });
+  const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, is_admin: !!u.is_admin, vota: !!u.vota });
 
   api.post('/login', (req, res) => {
     const mail = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
@@ -2741,7 +2768,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   api.get('/users', adminOnly, (req, res) => {
     res.json(
       q(
-        `SELECT id, name, email, is_admin, active, (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = users.id) AS passkeys
+        `SELECT id, name, email, is_admin, active, vota, (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = users.id) AS passkeys
          FROM users ORDER BY name COLLATE NOCASE`
       ).all()
     );
@@ -2753,11 +2780,12 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (q('SELECT id FROM users WHERE email = ?').get(mail)) {
       throw new HttpError(409, 'Já existe uma pessoa com esse e-mail.');
     }
-    const r = q('INSERT INTO users (name, email, pass_hash, is_admin) VALUES (?, ?, ?, ?)').run(
+    const r = q('INSERT INTO users (name, email, pass_hash, is_admin, vota) VALUES (?, ?, ?, ?, ?)').run(
       text(b.name, 'Nome', 80, true),
       mail,
       hashPassword(password(b.password)),
-      b.is_admin ? 1 : 0
+      b.is_admin ? 1 : 0,
+      b.vota === false ? 0 : 1
     );
     // Quem chega agora não recebe o histórico inteiro como "não lido".
     log(req, 'adicionou a pessoa', 'users', Number(r.lastInsertRowid), text(b.name, 'Nome', 80, true));
@@ -2781,11 +2809,12 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
         throw new HttpError(409, 'Já existe uma pessoa com esse e-mail.');
       }
       const newPw = b.password ? hashPassword(password(b.password)) : null;
-      q('UPDATE users SET name = ?, email = ?, is_admin = ?, active = ?, pass_hash = ? WHERE id = ?').run(
+      q('UPDATE users SET name = ?, email = ?, is_admin = ?, active = ?, vota = ?, pass_hash = ? WHERE id = ?').run(
         'name' in b ? text(b.name, 'Nome', 80, true) : u.name,
         mail,
         isAdmin,
         active,
+        'vota' in b ? (b.vota ? 1 : 0) : u.vota,
         newPw || u.pass_hash,
         id
       );
@@ -2793,6 +2822,104 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       if (b.clear_passkeys) q('DELETE FROM passkeys WHERE user_id = ?').run(id);
     });
     res.json({ ok: true });
+  });
+
+  // ---------- votação dos sócios ----------
+  // Consultiva: registra a posição de cada sócio. Voto nominal; o resultado de uma questão (contagem,
+  // quem votou em quê, comentários, histórico) só sai do servidor para quem já votou nela, ou para
+  // todos depois do encerramento. Antes disso, quem não votou vê só quantos votaram.
+
+  const electorate = () => q('SELECT id, name FROM users WHERE active = 1 AND vota = 1 ORDER BY name COLLATE NOCASE').all();
+  const isOpen = (round) => now() <= round.closesAt;
+  const parseChoices = (json) => {
+    try {
+      const v = JSON.parse(json);
+      return Array.isArray(v) ? v : [];
+    } catch {
+      return [];
+    }
+  };
+
+  api.get('/votacao', (req, res) => {
+    const voters = electorate();
+    const voterIds = new Set(voters.map((u) => u.id));
+    const out = rounds.map((round) => {
+      const votes = q('SELECT question_id, user_id, choices, comment, updated_at FROM poll_votes WHERE round_id = ? ORDER BY updated_at').all(round.id);
+      const history = q('SELECT question_id, user_id, choices, comment, created_at FROM poll_vote_history WHERE round_id = ? ORDER BY id').all(round.id);
+      const open = isOpen(round);
+      return {
+        id: round.id,
+        titulo: round.titulo,
+        descricao: round.descricao,
+        encerramento: round.encerramento,
+        encerrada: !open,
+        questoes: round.questoes.map((qq) => {
+          const mine = votes.find((v) => v.question_id === qq.id && v.user_id === req.user.id);
+          const counted = votes.filter((v) => v.question_id === qq.id && voterIds.has(v.user_id));
+          const visible = !open || !!mine;
+          const base = {
+            id: qq.id,
+            numero: qq.numero,
+            bloco: qq.bloco,
+            titulo: qq.titulo,
+            contexto: qq.contexto,
+            tipo: qq.tipo,
+            opcoes: qq.opcoes,
+            eleitores: voters.length,
+            votaram: counted.length,
+            meu_voto: mine ? { escolhas: parseChoices(mine.choices), comentario: mine.comment, em: mine.updated_at } : null,
+            visivel: visible,
+          };
+          if (!visible) return base;
+          const ballots = counted.map((v) => ({ user_id: v.user_id, escolhas: parseChoices(v.choices), comentario: v.comment, em: v.updated_at }));
+          return {
+            ...base,
+            resultado: {
+              ...votacao.tally(qq, ballots, voters.length),
+              votos: ballots.map((b) => ({
+                ...b,
+                historico: history
+                  .filter((h) => h.question_id === qq.id && h.user_id === b.user_id)
+                  .map((h) => ({ escolhas: parseChoices(h.choices), comentario: h.comment, em: h.created_at })),
+              })),
+            },
+          };
+        }),
+      };
+    });
+    res.json({ pode_votar: voterIds.has(req.user.id), eleitores: voters, rodadas: out });
+  });
+
+  api.put('/votacao/:round/:question', (req, res) => {
+    const round = rounds.find((r) => r.id === req.params.round);
+    const question = round && round.questoes.find((x) => x.id === req.params.question);
+    if (!question) throw new HttpError(404, 'Questão não encontrada.');
+    if (!isOpen(round)) throw new HttpError(409, 'Esta votação já foi encerrada. Os votos ficam só para consulta.');
+    if (!req.user.vota) throw new HttpError(403, 'Seu cadastro não está entre os sócios que votam.');
+    const b = req.body;
+    if (!Array.isArray(b.escolhas) || !b.escolhas.length) bad('Escolha uma opção.');
+    const choices = [...new Set(b.escolhas)];
+    const valid = new Set(question.opcoes.map((o) => o.id));
+    if (choices.some((c) => typeof c !== 'string' || !valid.has(c))) bad('Opção inválida.');
+    if (question.tipo === 'unica' && choices.length !== 1) bad('Esta questão é de escolha única.');
+    const comment = text(b.comentario, 'Comentário', 2000);
+    if (choices.includes(votacao.OUTRA) && !comment) bad('Ao marcar "Outra / quero discutir", explique no comentário.');
+    // Guarda na ordem das opções, para comparar e exportar sempre igual.
+    const ordered = question.opcoes.map((o) => o.id).filter((id) => choices.includes(id));
+    const json = JSON.stringify(ordered);
+    const at = new Date(now()).toISOString().replace('T', ' ').slice(0, 19); // mesmo formato das outras datas (UTC)
+    const current = q('SELECT choices, comment FROM poll_votes WHERE round_id = ? AND question_id = ? AND user_id = ?').get(round.id, question.id, req.user.id);
+    if (current && current.choices === json && current.comment === comment) return res.json({ ok: true, alterado: false });
+    tx(() => {
+      q(
+        `INSERT INTO poll_votes (round_id, question_id, user_id, choices, comment, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (round_id, question_id, user_id) DO UPDATE SET choices = excluded.choices, comment = excluded.comment, updated_at = excluded.updated_at`
+      ).run(round.id, question.id, req.user.id, json, comment, at);
+      q('INSERT INTO poll_vote_history (round_id, question_id, user_id, choices, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(round.id, question.id, req.user.id, json, comment, at);
+      // Nas novidades aparece que a pessoa votou, nunca em quê.
+      log(req, current ? 'mudou o voto na votação' : 'votou na votação', 'votacao', null, round.titulo, `Questão ${question.numero}: ${question.titulo}`);
+    });
+    res.json({ ok: true, alterado: true });
   });
 
   // ---------- erros ----------

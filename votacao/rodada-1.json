@@ -1,0 +1,243 @@
+{
+  "id": "rodada-1",
+  "titulo": "Contrato social e acordo de sócios — 1ª rodada",
+  "descricao": "Votação consultiva: registra a posição de cada sócio para levar ao advogado. Não substitui a assinatura do contrato.",
+  "encerramento": "2026-12-20T23:59:00-03:00",
+  "questoes": [
+    {
+      "id": "q01",
+      "bloco": "Participação e trabalho",
+      "titulo": "Divisão das quotas",
+      "contexto": "Como o capital social fica repartido entre os cinco sócios.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "20% para cada" },
+        { "id": "b", "texto": "Proporcional ao dinheiro aportado" },
+        { "id": "c", "texto": "Iguais, com participação extra aos operadores adquirida ao longo do tempo" }
+      ]
+    },
+    {
+      "id": "q02",
+      "bloco": "Participação e trabalho",
+      "titulo": "Remuneração dos sócios que operam",
+      "contexto": "Como são pagos os sócios que trabalham no dia a dia da loja.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Pró-labore fixo de mercado" },
+        { "id": "b", "texto": "Pró-labore baixo mais fatia maior do lucro" },
+        { "id": "c", "texto": "Sem retirada até a loja atingir o equilíbrio" }
+      ]
+    },
+    {
+      "id": "q03",
+      "bloco": "Participação e trabalho",
+      "titulo": "Permanência mínima dos operadores",
+      "contexto": "Por quanto tempo os sócios que operam se comprometem a ficar na operação.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "12 meses" },
+        { "id": "b", "texto": "24 meses" },
+        { "id": "c", "texto": "36 meses" },
+        { "id": "d", "texto": "Sem prazo" }
+      ]
+    },
+    {
+      "id": "q04",
+      "bloco": "Gestão",
+      "titulo": "Quem administra",
+      "contexto": "Quem assina pela empresa e responde pela gestão diária.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Um sócio operador" },
+        { "id": "b", "texto": "Os dois operadores em conjunto" },
+        { "id": "c", "texto": "Um sócio operador mais gerente contratado" }
+      ]
+    },
+    {
+      "id": "q05",
+      "bloco": "Gestão",
+      "titulo": "Valor que o administrador decide sozinho",
+      "contexto": "Limite de gasto ou compromisso que o administrador assume sem consultar os demais.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Até R$ 5 mil" },
+        { "id": "b", "texto": "Até R$ 10 mil" },
+        { "id": "c", "texto": "Até R$ 20 mil" }
+      ]
+    },
+    {
+      "id": "q06",
+      "bloco": "Gestão",
+      "titulo": "Quórum para decisões graves",
+      "contexto": "Quantos sócios precisam concordar para aprovar uma decisão grave.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "3 de 5" },
+        { "id": "b", "texto": "4 de 5" },
+        { "id": "c", "texto": "Unanimidade" }
+      ]
+    },
+    {
+      "id": "q07",
+      "bloco": "Gestão",
+      "titulo": "O que conta como decisão grave",
+      "contexto": "Marque todos os assuntos que devem exigir o quórum da questão anterior.",
+      "tipo": "multipla",
+      "opcoes": [
+        { "id": "a", "texto": "Novo aporte" },
+        { "id": "b", "texto": "Tomar dívida" },
+        { "id": "c", "texto": "Entrada de novo sócio" },
+        { "id": "d", "texto": "Venda ou licença da marca" },
+        { "id": "e", "texto": "Mudar o objeto" },
+        { "id": "f", "texto": "Trocar o administrador" },
+        { "id": "g", "texto": "Encerrar a loja" },
+        { "id": "h", "texto": "Renovar ou rescindir a locação" }
+      ]
+    },
+    {
+      "id": "q08",
+      "bloco": "Gestão",
+      "titulo": "Impasse",
+      "contexto": "O que acontece quando os sócios não chegam ao quórum numa decisão necessária.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Mediação obrigatória antes de qualquer medida" },
+        { "id": "b", "texto": "Voto de desempate do administrador" },
+        { "id": "c", "texto": "Um sócio oferece preço e o outro escolhe comprar ou vender" }
+      ]
+    },
+    {
+      "id": "q09",
+      "bloco": "Dinheiro",
+      "titulo": "Teto de aporte extra por sócio, além do capital inicial",
+      "contexto": "Quanto cada sócio pode ser chamado a aportar a mais, se a loja precisar.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Nenhum aporte extra obrigatório" },
+        { "id": "b", "texto": "Até R$ 20 mil" },
+        { "id": "c", "texto": "Até R$ 40 mil" },
+        { "id": "d", "texto": "Decidido caso a caso por quórum qualificado" }
+      ]
+    },
+    {
+      "id": "q10",
+      "bloco": "Dinheiro",
+      "titulo": "Sócio que não acompanha um aporte aprovado",
+      "contexto": "O que acontece com quem não coloca a sua parte num aporte que foi aprovado.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "É diluído" },
+        { "id": "b", "texto": "Os demais emprestam à empresa em nome dele, com juros" },
+        { "id": "c", "texto": "Aporte é obrigatório, com multa" }
+      ]
+    },
+    {
+      "id": "q11",
+      "bloco": "Dinheiro",
+      "titulo": "Lucros nos dois primeiros anos",
+      "contexto": "Quanto do lucro pode ser distribuído aos sócios no início da operação.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Reinvestir tudo até recompor a reserva" },
+        { "id": "b", "texto": "Distribuir até 30%" },
+        { "id": "c", "texto": "Distribuir até 50%" }
+      ]
+    },
+    {
+      "id": "q12",
+      "bloco": "Dinheiro",
+      "titulo": "Gatilhos de encerramento do plano de negócios",
+      "contexto": "O plano prevê R$ 50 mil por mês no mês 6, R$ 65 mil no mês 12 e operação no azul em 24 meses.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Adotar como estão" },
+        { "id": "b", "texto": "Adotar com outros números" },
+        { "id": "c", "texto": "Não fixar gatilhos" }
+      ]
+    },
+    {
+      "id": "q13",
+      "bloco": "Saída e sucessão",
+      "titulo": "Valor das quotas de quem sai",
+      "contexto": "Como se calcula quanto vale a participação de um sócio que deixa a sociedade.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Patrimônio contábil" },
+        { "id": "b", "texto": "Patrimônio a valor de mercado, por balanço especial" },
+        { "id": "c", "texto": "Múltiplo do faturamento definido no contrato" },
+        { "id": "d", "texto": "Avaliador independente" }
+      ]
+    },
+    {
+      "id": "q14",
+      "bloco": "Saída e sucessão",
+      "titulo": "Prazo para pagar quem sai",
+      "contexto": "Em quantas parcelas a empresa paga as quotas de quem sai.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "12 parcelas" },
+        { "id": "b", "texto": "24 parcelas" },
+        { "id": "c", "texto": "36 parcelas" }
+      ]
+    },
+    {
+      "id": "q15",
+      "bloco": "Saída e sucessão",
+      "titulo": "Morte ou divórcio de sócio",
+      "contexto": "O que acontece com as quotas quando passam a herdeiro ou ex-cônjuge.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Herdeiro ou ex-cônjuge entra como sócio" },
+        { "id": "b", "texto": "Recebe o valor das quotas e não entra" },
+        { "id": "c", "texto": "Os demais sócios escolhem" }
+      ]
+    },
+    {
+      "id": "q16",
+      "bloco": "Saída e sucessão",
+      "titulo": "Venda de quotas a terceiros",
+      "contexto": "Se e como um sócio pode vender a sua participação a alguém de fora.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Proibida sem unanimidade" },
+        { "id": "b", "texto": "Permitida, com preferência dos demais" },
+        { "id": "c", "texto": "Permitida, com preferência e direito de vender junto" }
+      ]
+    },
+    {
+      "id": "q17",
+      "bloco": "Saída e sucessão",
+      "titulo": "Não concorrência depois de sair",
+      "contexto": "Restrição a quem sai de abrir ou trabalhar num negócio concorrente.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Nenhuma" },
+        { "id": "b", "texto": "Laranjeiras e bairros vizinhos por 2 anos" },
+        { "id": "c", "texto": "Cidade do Rio por 2 anos" }
+      ]
+    },
+    {
+      "id": "q18",
+      "bloco": "Pendências do projeto",
+      "titulo": "Fiança da locação",
+      "contexto": "Como se divide o risco assumido por quem for fiador do contrato de locação.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Rateio igual entre os cinco" },
+        { "id": "b", "texto": "Rateio proporcional às quotas" },
+        { "id": "c", "texto": "Fiadores recebem remuneração pelo risco" }
+      ]
+    },
+    {
+      "id": "q19",
+      "bloco": "Pendências do projeto",
+      "titulo": "Titular do pedido de marca",
+      "contexto": "Em nome de quem o pedido de registro da marca é depositado no INPI.",
+      "tipo": "unica",
+      "opcoes": [
+        { "id": "a", "texto": "Esperar o CNPJ e depositar pela empresa" },
+        { "id": "b", "texto": "Depositar já em nome de um sócio, com cessão à empresa" }
+      ]
+    }
+  ]
+}

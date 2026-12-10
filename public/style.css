@@ -1031,3 +1031,77 @@ main.people > .hint { padding: 0 16px 24px; }
 /* ---------- 3D ---------- */
 main.model { flex: 1; display: flex; min-height: 0; }
 .model-frame { flex: 1; width: 100%; min-height: 320px; border: 0; display: block; background: var(--paper); }
+
+/* ---------- votação dos sócios ---------- */
+main.polls { width: 100%; max-width: 860px; margin: 0 auto; padding: 0 0 40px; }
+.poll-head { display: flex; flex-direction: column; gap: 8px; padding: 16px 16px 4px; }
+.poll-head h1 { font-size: 24px; line-height: 1.2; }
+.poll-head .seg { align-self: flex-start; }
+.poll-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 14px; }
+.poll-list { display: flex; flex-direction: column; gap: 12px; padding: 4px 16px 0; }
+.poll-bloco { font-size: 19px; margin: 18px 0 2px; }
+.poll-q { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 12px; }
+.poll-q.voted { border-color: #b9d3aa; }
+@media (prefers-color-scheme: dark) { .poll-q.voted { border-color: rgb(79 122 58 / 0.6); } }
+.poll-q-head { display: flex; align-items: flex-start; gap: 10px; }
+.poll-q-head > div { flex: 1; min-width: 0; }
+.poll-q-head h3 { margin: 0; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
+.poll-num { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 700; background: var(--card); border: 1px solid var(--line); }
+.poll-mine { flex: none; font-size: 12px; font-weight: 600; color: #2f5220; background: #e3efdc; border-radius: 999px; padding: 2px 9px; white-space: nowrap; }
+.poll-mine.pending { color: #6b4a06; background: #f6e7c8; }
+@media (prefers-color-scheme: dark) { .poll-mine { color: #9cc986; background: rgb(79 122 58 / 0.22); } .poll-mine.pending { color: #e6b566; background: rgb(183 121 31 / 0.2); } }
+.poll-context { margin: 0; color: var(--muted); font-size: 14px; }
+.poll-form { display: flex; flex-direction: column; gap: 10px; }
+.poll-opts { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.poll-opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; }
+.poll-opt:hover { border-color: var(--muted); }
+.poll-opt:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.poll-opt input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.poll-opt.outra { border-style: dashed; }
+.poll-comment { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.poll-comment textarea { width: 100%; color: var(--ink); }
+.poll-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.poll-hidden { margin: 0; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: 14px; }
+.poll-results { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.poll-seal { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 8px 12px; border-radius: 8px; font-size: 14px; }
+.poll-seal strong { font-size: 15px; }
+.s-unanimidade { background: #e3efdc; color: #2f5220; }
+.s-maioria { background: #f6e7c8; color: #6b4a06; }
+.s-sem_maioria { background: #f6d9d5; color: #8a1f17; }
+.s-oculto { background: var(--card); color: var(--muted); border: 1px solid var(--line); }
+@media (prefers-color-scheme: dark) {
+  .s-unanimidade { background: rgb(79 122 58 / 0.22); color: #9cc986; }
+  .s-maioria { background: rgb(183 121 31 / 0.2); color: #e6b566; }
+  .s-sem_maioria { background: rgb(239 138 126 / 0.18); color: #ef8a7e; }
+}
+.poll-bars { display: flex; flex-direction: column; gap: 10px; }
+.poll-bar-head { display: flex; align-items: baseline; gap: 8px; font-size: 14px; }
+.poll-bar-head > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.poll-bar-head strong { font-variant-numeric: tabular-nums; }
+.poll-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 4px; }
+.poll-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.poll-bars li.outra .poll-bar span { background: var(--muted); }
+.poll-who { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; font-size: 13px; }
+.poll-tag { font-size: 11px; font-weight: 600; border-radius: 999px; padding: 0 7px; }
+.poll-comments h4 { margin: 0 0 6px; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.poll-comments ul { display: flex; flex-direction: column; gap: 8px; }
+.poll-comments li { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; }
+.poll-comments li > div { min-width: 0; overflow-wrap: anywhere; }
+.poll-history { font-size: 13px; }
+.poll-history summary { cursor: pointer; color: var(--muted); }
+.poll-history > ul { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.poll-history ol { margin: 2px 0 0; padding-left: 20px; }
+.poll-summary { padding: 0 16px; }
+.poll-summary .toolbar { padding: 12px 0; }
+.poll-sum { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); }
+.poll-sum-bloco { padding: 10px 14px 4px; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; border-top: 1px solid var(--line); }
+.poll-sum-bloco:first-child { border-top: 0; }
+.poll-sum-row { width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; padding: 10px 14px; border: 0; background: none; cursor: pointer; min-height: 56px; }
+.poll-sum-row:hover { background: var(--card); }
+.poll-sum-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.poll-seal-pill { flex: none; font-size: 12px; font-weight: 600; border-radius: 999px; padding: 2px 9px; white-space: nowrap; }
+@media (max-width: 560px) {
+  .poll-q { padding: 12px; }
+  .poll-sum-row { flex-wrap: wrap; }
+  .poll-sum-row .poll-seal-pill { margin-left: 38px; }
+}

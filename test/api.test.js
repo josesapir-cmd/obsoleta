@@ -1290,3 +1290,172 @@ test('anexos em comentários: enviar, baixar, permissões e limpeza', async () =
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(stored(), before);
 });
+
+// ---------- votação dos sócios ----------
+
+const votacao = require('../votacao');
+
+test('votação: selo sobre os cinco sócios, "Outra" não decide, múltipla seleção por item', () => {
+  const unica = { tipo: 'unica', opcoes: [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'outra', outra: true }] };
+  const v = (...ids) => ids.map((x) => ({ escolhas: [x] }));
+  const selo = (votes) => votacao.tally(unica, votes, 5);
+  assert.deepEqual([selo(v('a', 'a', 'a', 'a', 'a')).selo, selo(v('a', 'a', 'a', 'a', 'a')).opcao], ['unanimidade', 'a']);
+  assert.deepEqual([selo(v('b', 'b', 'b', 'b', 'a')).selo, selo(v('b', 'b', 'b', 'b', 'a')).votos_lider], ['maioria', 4]);
+  assert.deepEqual([selo(v('c', 'c', 'c', 'a', 'b')).selo, selo(v('c', 'c', 'c', 'a', 'b')).opcao], ['maioria', 'c']);
+  assert.equal(selo(v('a', 'a', 'b', 'b', 'c')).selo, 'sem_maioria'); // 2-2-1
+  assert.equal(selo(v('a', 'a', 'b', 'b', 'c')).opcao, null);
+  // a conta é sobre os cinco, não sobre quem já votou: 3 votos iguais com 2 faltando é maioria, não unanimidade
+  const parcial = selo(v('a', 'a', 'a'));
+  assert.deepEqual([parcial.selo, parcial.faltam], ['maioria', 2]);
+  assert.equal(selo(v('a', 'a')).selo, 'sem_maioria');
+  assert.equal(selo([]).selo, 'sem_maioria');
+  // "Outra / quero discutir" entra na contagem, mas nunca vira decisão
+  const discutir = selo(v('outra', 'outra', 'outra', 'a', 'a'));
+  assert.deepEqual([discutir.selo, discutir.discutir, discutir.opcao], ['sem_maioria', 3, null]);
+  // múltipla seleção: um selo por item
+  const multi = { tipo: 'multipla', opcoes: [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'outra', outra: true }] };
+  const m = votacao.tally(multi, [{ escolhas: ['a', 'b'] }, { escolhas: ['a', 'b'] }, { escolhas: ['a', 'b'] }, { escolhas: ['a'] }, { escolhas: ['a', 'outra'] }], 5);
+  assert.deepEqual(m.itens.map((x) => [x.id, x.votos, x.selo]), [['a', 5, 'unanimidade'], ['b', 3, 'maioria'], ['c', 0, 'sem_maioria']]);
+  assert.deepEqual(m.aprovados, ['a', 'b']);
+  // opção tirada do arquivo depois de votada aparece à parte
+  assert.deepEqual(votacao.tally(unica, [{ escolhas: ['z'] }], 5).removidas, { z: 1 });
+});
+
+test('votação: o arquivo de questões é conferido ao ler', () => {
+  const ok = { id: 'r1', titulo: 'R', encerramento: '2030-01-01T23:59:00-03:00', questoes: [{ id: 'q1', bloco: 'B', titulo: 'T', tipo: 'unica', opcoes: [{ id: 'a', texto: 'A' }, { id: 'b', texto: 'B' }] }] };
+  const parse = (o) => votacao.parseRound('r.json', JSON.stringify(o));
+  const r = parse(ok);
+  assert.deepEqual(r.questoes[0].opcoes.map((o) => o.id), ['a', 'b', 'outra']); // "Outra" entra sozinha
+  const broken = (change, msg) => assert.throws(() => parse({ ...ok, ...change }), msg);
+  broken({ encerramento: '20/12/2026' }, /encerramento/);
+  broken({ questoes: [{ ...ok.questoes[0], tipo: 'livre' }] }, /tipo/);
+  broken({ questoes: [ok.questoes[0], ok.questoes[0]] }, /repetido/);
+  broken({ questoes: [{ ...ok.questoes[0], opcoes: [{ id: 'a', texto: 'A' }] }] }, /duas opções/);
+  broken({ questoes: [{ ...ok.questoes[0], opcoes: [{ id: 'a', texto: 'A' }, { id: 'outra', texto: 'x' }] }] }, /reservado/);
+  assert.throws(() => votacao.parseRound('r.json', '{ quebrado'), /JSON inválido/);
+  // a rodada de verdade do projeto é válida
+  const real = votacao.loadRounds(path.join(__dirname, '..', 'votacao'));
+  assert.equal(real[0].questoes.length, 19);
+  assert.deepEqual(real[0].questoes.filter((x) => x.tipo === 'multipla').map((x) => x.id), ['q07']);
+});
+
+test('votação: um voto por sócio, troca com histórico, resultado oculto até votar, bloqueio após o prazo', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-vot-'));
+  const polls = path.join(dir, 'votacao');
+  fs.mkdirSync(polls);
+  const question = (id, tipo = 'unica') => ({ id, bloco: 'Gestão', titulo: `Questão ${id}`, contexto: '', tipo, opcoes: [{ id: 'a', texto: 'A' }, { id: 'b', texto: 'B' }, { id: 'c', texto: 'C' }] });
+  fs.writeFileSync(path.join(polls, '1-aberta.json'), JSON.stringify({ id: 'aberta', titulo: 'Aberta', encerramento: '2030-06-30T23:59:00-03:00', questoes: [question('q1'), question('q2', 'multipla')] }));
+  fs.writeFileSync(path.join(polls, '2-encerrada.json'), JSON.stringify({ id: 'velha', titulo: 'Encerrada', encerramento: '2030-01-01T00:00:00-03:00', questoes: [question('q1')] }));
+  let clock = Date.parse('2030-03-01T12:00:00Z');
+  const app = createApp({ dbPath: ':memory:', uploadDir: path.join(dir, 'u'), filesDir: path.join(dir, 'f'), pollsDir: polls, now: () => clock, admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' } });
+  const srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}/api`;
+  const session = () => {
+    let cookie = '';
+    return async (method, p, body) => {
+      const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie }, body: body ? JSON.stringify(body) : undefined });
+      const set = res.headers.get('set-cookie');
+      if (set) cookie = set.split(';')[0];
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+  };
+  try {
+    const ana = session();
+    await ana('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const people = {};
+    for (const name of ['Beto', 'Caio', 'Dani', 'Eva']) {
+      const email = `${name.toLowerCase()}@example.com`;
+      people[name] = { id: (await ana('POST', '/users', { name, email, password: `senha-de-${name}-123` })).body.id, call: session() };
+      await people[name].call('POST', '/login', { email, password: `senha-de-${name}-123` });
+    }
+    // quem não é sócio não vota nem conta no quórum
+    const gerente = (await ana('POST', '/users', { name: 'Gerente', email: 'gerente@example.com', password: 'senha-do-gerente-1', vota: false })).body.id;
+    const ger = session();
+    await ger('POST', '/login', { email: 'gerente@example.com', password: 'senha-do-gerente-1' });
+    const beto = people.Beto.call;
+    const caio = people.Caio.call;
+    const get = async (who, round = 'aberta', qid = 'q1') => (await who('GET', '/votacao')).body.rodadas.find((r) => r.id === round).questoes.find((x) => x.id === qid);
+    const vote = (who, escolhas, comentario, round = 'aberta', qid = 'q1') => who('PUT', `/votacao/${round}/${qid}`, { escolhas, comentario });
+    const st = (await ana('GET', '/votacao')).body;
+    assert.deepEqual([st.eleitores.length, st.pode_votar, st.eleitores.some((u) => u.id === gerente)], [5, true, false]);
+    assert.equal((await ger('GET', '/votacao')).body.pode_votar, false);
+    assert.equal((await vote(ger, ['a'])).status, 403);
+    assert.equal((await fetch(`${url}/votacao`)).status, 401);
+
+    // validações
+    assert.equal((await vote(beto, [])).status, 400);
+    assert.equal((await vote(beto, ['a', 'b'])).status, 400); // escolha única
+    assert.equal((await vote(beto, ['z'])).status, 400);
+    assert.equal((await vote(beto, ['outra'])).status, 400); // "Outra" exige comentário
+    assert.equal((await vote(beto, ['outra'], '   ')).status, 400);
+    assert.equal((await beto('PUT', '/votacao/aberta/q99', { escolhas: ['a'] })).status, 404);
+
+    // resultado oculto para quem ainda não votou: só a contagem de quem votou
+    assert.equal((await vote(beto, ['a'], 'prefiro igual')).status, 200);
+    let qCaio = await get(caio);
+    assert.deepEqual([qCaio.visivel, qCaio.votaram, qCaio.eleitores, qCaio.meu_voto, qCaio.resultado], [false, 1, 5, null, undefined]);
+    const raw = JSON.stringify((await caio('GET', '/votacao')).body);
+    assert.ok(!raw.includes('prefiro igual')); // o comentário do Beto nem sai do servidor
+    let qBeto = await get(beto);
+    assert.equal(qBeto.visivel, true);
+    assert.deepEqual(qBeto.resultado.votos.map((v) => [v.user_id, v.escolhas, v.comentario]), [[people.Beto.id, ['a'], 'prefiro igual']]);
+    assert.equal((await get(beto, 'aberta', 'q2')).visivel, false); // visibilidade é por questão
+
+    // um voto por sócio: votar de novo troca o voto, não soma
+    clock += 60_000;
+    assert.equal((await vote(beto, ['b'])).status, 200);
+    clock += 60_000;
+    assert.deepEqual((await vote(beto, ['b'])).body, { ok: true, alterado: false }); // igual ao atual: não vira histórico
+    assert.equal((await vote(beto, ['outra'], 'quero conversar sobre isso')).status, 200);
+    qBeto = await get(beto);
+    assert.equal(qBeto.votaram, 1);
+    assert.deepEqual(qBeto.resultado.votos.length, 1);
+    assert.deepEqual(qBeto.meu_voto.escolhas, ['outra']);
+    assert.deepEqual(qBeto.resultado.votos[0].historico.map((h) => [h.escolhas, h.comentario, h.em]), [
+      [['a'], 'prefiro igual', '2030-03-01 12:00:00'],
+      [['b'], '', '2030-03-01 12:01:00'],
+      [['outra'], 'quero conversar sobre isso', '2030-03-01 12:02:00'],
+    ]);
+    assert.equal(qBeto.resultado.selo, 'sem_maioria');
+
+    // quatro de cinco na mesma opção: maioria; o quinto completa a unanimidade
+    await vote(beto, ['c']);
+    for (const name of ['Caio', 'Dani', 'Eva']) await vote(people[name].call, ['c']);
+    qCaio = await get(caio);
+    assert.deepEqual([qCaio.visivel, qCaio.votaram, qCaio.resultado.selo, qCaio.resultado.opcao, qCaio.resultado.votos_lider, qCaio.resultado.faltam], [true, 4, 'maioria', 'c', 4, 1]);
+    await vote(ana, ['c']);
+    assert.equal((await get(ana)).resultado.selo, 'unanimidade');
+
+    // múltipla seleção, com "Outra" junto
+    assert.equal((await vote(beto, ['a', 'c', 'outra'], 'e também X', 'aberta', 'q2')).status, 200);
+    assert.deepEqual((await get(beto, 'aberta', 'q2')).meu_voto.escolhas, ['a', 'c', 'outra']);
+
+    // as novidades dizem que a pessoa votou, nunca em quê
+    const feed = (await caio('GET', '/activity')).body;
+    const entry = feed.find((a) => a.kind === 'votacao' && a.user_id === people.Beto.id);
+    assert.ok(entry && /^(votou|mudou o voto) na votação$/.test(entry.text) && entry.detail.startsWith('Questão'));
+    assert.ok(!feed.some((a) => a.kind === 'votacao' && /quero conversar|prefiro/.test(a.detail)));
+
+    // rodada encerrada: somente leitura, e o resultado aparece para todos, inclusive quem não votou
+    const velha = await get(caio, 'velha');
+    assert.deepEqual([velha.visivel, velha.meu_voto, velha.resultado.votaram], [true, null, 0]);
+    assert.equal((await vote(caio, ['a'], '', 'velha')).status, 409);
+    const ger1 = await get(ger, 'velha');
+    assert.equal(ger1.visivel, true);
+    // o prazo passa: a rodada aberta também fecha
+    clock = Date.parse('2030-07-01T03:00:00Z'); // 1 minuto depois de 30/06 23:59 em Brasília
+    assert.equal((await vote(caio, ['a'])).status, 409);
+    const closed = (await ger('GET', '/votacao')).body.rodadas.find((r) => r.id === 'aberta');
+    assert.deepEqual([closed.encerrada, closed.questoes[0].visivel, closed.questoes[0].resultado.selo], [true, true, 'unanimidade']);
+    assert.deepEqual((await get(caio)).meu_voto.escolhas, ['c']); // o voto continua lá
+
+    // tirar alguém do quórum muda a base do selo
+    await ana('PATCH', `/users/${people.Eva.id}`, { vota: false });
+    const sem = await get(ana);
+    assert.deepEqual([sem.eleitores, sem.votaram, sem.resultado.selo], [4, 4, 'unanimidade']);
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

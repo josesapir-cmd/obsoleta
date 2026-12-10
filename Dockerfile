@@ -2,7 +2,8 @@ FROM node:22-slim
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY server.js preview.js ./
+COPY server.js preview.js votacao.js ./
+COPY votacao ./votacao
 COPY public ./public
 COPY assets ./assets
 RUN mkdir /data

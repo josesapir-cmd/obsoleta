@@ -9,8 +9,9 @@ let me = null;
 let state = null;
 let stateJson = '';
 let people = null; // lista completa, só para admin
-let view = { '#referencias': 'refs', '#arquivos': 'files', '#conta': 'ledger', '#pagamentos': 'ledger', '#cardapio': 'market', '#catalogo': 'books', '#3d': 'model' }[location.hash] || 'tasks';
+let view = { '#referencias': 'refs', '#arquivos': 'files', '#conta': 'ledger', '#pagamentos': 'ledger', '#cardapio': 'market', '#catalogo': 'books', '#3d': 'model', '#votacao': 'polls' }[location.hash] || 'tasks';
 let market = null; // dados da aba Cardápio, carregados só quando ela é aberta
+let polls = null; // dados da aba Votação, idem
 const marketUi = { tipo: 'todas', onlyA: true, selected: null, highlight: null, focus: null };
 let showSettled = false;
 const filter = { who: 'all', hideDone: false };
@@ -1396,6 +1397,10 @@ function openActivityTarget(a) {
     go('books', '#catalogo');
     return a.target_id ? bookDialog(a.target_id) : undefined;
   }
+  if (a.kind === 'votacao') {
+    go('polls', '#votacao');
+    return refresh(true);
+  }
   if (a.kind === 'market') {
     go('market', '#cardapio');
     return refresh(true);
@@ -1538,13 +1543,19 @@ async function refresh(force = false) {
   connectLive();
   if (!force && busy()) return;
   try {
-    const [s, p, m] = await Promise.all([api('GET', '/state'), me.is_admin ? api('GET', '/users') : null, view === 'market' ? api('GET', '/market') : null]);
-    const json = JSON.stringify([s, p, m]);
+    const [s, p, m, v] = await Promise.all([
+      api('GET', '/state'),
+      me.is_admin ? api('GET', '/users') : null,
+      view === 'market' ? api('GET', '/market') : null,
+      view === 'polls' ? api('GET', '/votacao') : null,
+    ]);
+    const json = JSON.stringify([s, p, m, v]);
     if (json === stateJson && !force) return;
     stateJson = json;
     state = s;
     people = p;
     if (m) market = m;
+    if (v) polls = v;
     render();
   } catch (e) {
     if (me) toast(e.message);
@@ -3696,6 +3707,400 @@ function paymentsView() {
   );
 }
 
+// ---------- votação dos sócios ----------
+// Consultiva: registra a posição de cada sócio sobre os pontos do contrato social e do acordo de
+// sócios. As questões vêm de votacao/*.json; o servidor só envia o resultado de uma questão a quem
+// já votou nela (ou a todos, depois do encerramento).
+
+const pollUi = { round: null, mode: 'questoes', drafts: new Map(), saving: null };
+const SEAL_TEXT = { unanimidade: 'Unanimidade', maioria: 'Maioria', sem_maioria: 'Sem maioria' };
+// Prazos sempre no horário do Rio, onde a votação acontece, qualquer que seja o fuso do aparelho.
+const pollWhen = (iso) => new Date(iso).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const optionText = (q, id) => (q.opcoes.find((o) => o.id === id) || { texto: `opção removida (${id})` }).texto;
+const voterName = (id) => (userById(id) || {}).name || 'Alguém';
+
+function currentRound() {
+  if (!polls || !polls.rodadas.length) return null;
+  const r = polls.rodadas.find((x) => x.id === pollUi.round);
+  if (r) return r;
+  // Sem escolha: a primeira aberta; não havendo, a mais recente.
+  return polls.rodadas.find((x) => !x.encerrada) || polls.rodadas[polls.rodadas.length - 1];
+}
+
+// Selo de uma questão: rótulo curto (ex.: "Maioria (3 de 5)") e o que foi decidido. text junta os dois,
+// para a exportação e o resumo.
+function sealLine(q) {
+  const r = q.resultado;
+  if (!r) return null;
+  const partial = r.faltam > 0 ? ` (parcial: falta${r.faltam > 1 ? 'm' : ''} ${r.faltam} voto${r.faltam > 1 ? 's' : ''})` : '';
+  let out;
+  if (q.tipo === 'multipla') {
+    const items = r.itens.filter((x) => x.selo !== 'sem_maioria');
+    out = items.length
+      ? { seal: 'maioria', label: 'Itens com maioria', detail: items.map((x) => `${optionText(q, x.id)} (${x.selo === 'unanimidade' ? 'unanimidade' : `${x.votos} de ${r.eleitores}`})`).join('; ') }
+      : { seal: 'sem_maioria', label: 'Nenhum item com maioria', detail: '' };
+  } else if (r.selo === 'sem_maioria') {
+    out = { seal: 'sem_maioria', label: 'Sem maioria', detail: r.discutir > r.eleitores / 2 ? `${r.discutir} querem discutir` : '' };
+  } else {
+    out = { seal: r.selo, label: r.selo === 'unanimidade' ? 'Unanimidade' : `Maioria (${r.votos_lider} de ${r.eleitores})`, detail: optionText(q, r.opcao) };
+  }
+  out.detail += partial;
+  out.text = out.detail ? `${out.label}: ${out.detail.trim()}` : out.label;
+  return out;
+}
+
+function pollDraft(round, q) {
+  const key = `${round.id}/${q.id}`;
+  if (!pollUi.drafts.has(key)) {
+    pollUi.drafts.set(key, { escolhas: new Set(q.meu_voto ? q.meu_voto.escolhas : []), comentario: q.meu_voto ? q.meu_voto.comentario : '' });
+  }
+  return { key, d: pollUi.drafts.get(key) };
+}
+
+function pollForm(round, q) {
+  const { key, d } = pollDraft(round, q);
+  const name = `poll-${round.id}-${q.id}`;
+  const err = el('p', { class: 'form-error', role: 'alert' });
+  const comment = el('textarea', {
+    rows: 2,
+    maxLength: 2000,
+    value: d.comentario,
+    placeholder: 'Explique sua posição',
+    oninput: () => {
+      d.comentario = comment.value;
+    },
+  });
+  const commentLabel = el('span');
+  const paintComment = () => {
+    commentLabel.textContent = d.escolhas.has('outra') ? 'Comentário (obrigatório ao marcar "Outra / quero discutir")' : 'Comentário (opcional)';
+  };
+  paintComment();
+  const options = q.opcoes.map((o) => {
+    const input = el('input', {
+      type: q.tipo === 'unica' ? 'radio' : 'checkbox',
+      name,
+      value: o.id,
+      checked: d.escolhas.has(o.id),
+      onchange: () => {
+        if (q.tipo === 'unica') d.escolhas = new Set([o.id]);
+        else if (input.checked) d.escolhas.add(o.id);
+        else d.escolhas.delete(o.id);
+        paintComment();
+        if (o.outra && input.checked) comment.focus();
+      },
+    });
+    return el('label', { class: `poll-opt${o.outra ? ' outra' : ''}` }, input, el('span', null, o.texto));
+  });
+  const busySaving = pollUi.saving === key;
+  return el(
+    'form',
+    {
+      class: 'poll-form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        err.textContent = '';
+        if (!d.escolhas.size) return (err.textContent = q.tipo === 'unica' ? 'Escolha uma opção.' : 'Marque ao menos uma opção.');
+        if (d.escolhas.has('outra') && !d.comentario.trim()) {
+          comment.focus();
+          return (err.textContent = 'Ao marcar "Outra / quero discutir", explique no comentário.');
+        }
+        pollUi.saving = key;
+        render();
+        try {
+          const r = await api('PUT', `/votacao/${round.id}/${q.id}`, { escolhas: [...d.escolhas], comentario: d.comentario });
+          pollUi.drafts.delete(key);
+          toast(r.alterado ? (q.meu_voto ? 'Voto alterado.' : 'Voto registrado.') : 'Nada mudou no seu voto.');
+        } catch (ex) {
+          toast(ex.message);
+        }
+        pollUi.saving = null;
+        await refresh(true);
+      },
+    },
+    el('fieldset', { class: 'poll-opts' }, el('legend', { class: 'sr' }, q.titulo), options),
+    el('label', { class: 'poll-comment' }, commentLabel, comment),
+    err,
+    el(
+      'div',
+      { class: 'poll-actions' },
+      el('button', { class: 'btn primary', type: 'submit', disabled: busySaving }, busySaving ? 'Salvando…' : q.meu_voto ? 'Mudar meu voto' : 'Votar'),
+      q.meu_voto && el('span', { class: 'hint' }, `Seu voto atual, de ${fmtWhen(q.meu_voto.em)}: ${q.meu_voto.escolhas.map((id) => optionText(q, id)).join('; ')}`)
+    )
+  );
+}
+
+function pollResults(q) {
+  const r = q.resultado;
+  const s = sealLine(q);
+  const byOption = (id) => r.votos.filter((v) => v.escolhas.includes(id));
+  const max = Math.max(1, r.eleitores);
+  const item = (id) => r.itens && r.itens.find((x) => x.id === id);
+  return el(
+    'div',
+    { class: 'poll-results' },
+    el('p', { class: `poll-seal s-${s.seal}` }, el('strong', null, s.label), s.detail.trim() && el('span', null, s.detail.trim())),
+    el(
+      'ul',
+      { class: 'poll-bars' },
+      q.opcoes.map((o) => {
+        const who = byOption(o.id);
+        const it = item(o.id);
+        return el(
+          'li',
+          { class: o.outra ? 'outra' : null },
+          el('div', { class: 'poll-bar-head' }, el('span', null, o.texto), el('strong', null, `${who.length}`), it && it.selo !== 'sem_maioria' && el('span', { class: `poll-tag s-${it.selo}` }, it.selo === 'unanimidade' ? 'unanimidade' : 'maioria')),
+          el('div', { class: 'poll-bar', 'aria-hidden': 'true' }, el('span', { style: { width: `${(who.length / max) * 100}%` } })),
+          who.length > 0 && el('p', { class: 'poll-who' }, who.map((v) => el('span', { class: 'person' }, avatar(v.user_id), voterName(v.user_id))))
+        );
+      }),
+      Object.entries(r.removidas || {}).map(([id, n]) => el('li', { class: 'outra' }, el('div', { class: 'poll-bar-head' }, el('span', null, `Opção removida do arquivo (${id})`), el('strong', null, String(n)))))
+    ),
+    r.votos.some((v) => v.comentario) &&
+      el(
+        'div',
+        { class: 'poll-comments' },
+        el('h4', null, 'Comentários'),
+        el(
+          'ul',
+          null,
+          r.votos.filter((v) => v.comentario).map((v) => el('li', null, avatar(v.user_id), el('div', null, el('strong', null, voterName(v.user_id)), ' ', el('span', { class: 'rich' }, richText(v.comentario)))))
+        )
+      ),
+    r.votos.some((v) => v.historico.length > 1) &&
+      el(
+        'details',
+        { class: 'poll-history' },
+        el('summary', null, `Mudanças de voto (${r.votos.reduce((n, v) => n + Math.max(0, v.historico.length - 1), 0)})`),
+        el(
+          'ul',
+          null,
+          r.votos
+            .filter((v) => v.historico.length > 1)
+            .map((v) =>
+              el(
+                'li',
+                null,
+                el('strong', null, voterName(v.user_id)),
+                el(
+                  'ol',
+                  null,
+                  v.historico.map((h) => el('li', null, el('span', { class: 'hint' }, fmtWhen(h.em)), ' ', h.escolhas.map((id) => optionText(q, id)).join('; '), h.comentario && el('span', { class: 'hint' }, ` — “${h.comentario}”`)))
+                )
+              )
+            )
+        )
+      ),
+    r.faltam > 0 && el('p', { class: 'hint' }, `Ainda não votaram: ${polls.eleitores.filter((u) => !r.votos.some((v) => v.user_id === u.id)).map((u) => u.name).join(', ')}.`)
+  );
+}
+
+function pollCard(round, q) {
+  const open = !round.encerrada && polls.pode_votar;
+  return el(
+    'article',
+    { class: `poll-q${q.meu_voto ? ' voted' : ''}`, id: `q-${q.id}` },
+    el(
+      'header',
+      { class: 'poll-q-head' },
+      el('span', { class: 'poll-num' }, String(q.numero)),
+      el('div', null, el('h3', null, q.titulo), el('p', { class: 'hint' }, [q.tipo === 'unica' ? 'Escolha uma opção' : 'Marque quantas quiser', `${q.votaram} de ${q.eleitores} votaram`].join(' · '))),
+      q.meu_voto ? el('span', { class: 'poll-mine' }, '✓ votou') : open && el('span', { class: 'poll-mine pending' }, 'falta você')
+    ),
+    q.contexto && el('p', { class: 'poll-context' }, q.contexto),
+    open && pollForm(round, q),
+    !open && q.meu_voto && el('p', { class: 'hint' }, `Seu voto: ${q.meu_voto.escolhas.map((id) => optionText(q, id)).join('; ')}${q.meu_voto.comentario ? ` — “${q.meu_voto.comentario}”` : ''}`),
+    q.visivel
+      ? pollResults(q)
+      : el('p', { class: 'poll-hidden' }, polls.pode_votar ? 'O resultado desta questão aparece depois que você votar.' : 'O resultado aparece depois do encerramento.')
+  );
+}
+
+// ----- exportação para levar ao advogado -----
+
+function pollExportRows(round) {
+  return round.questoes.map((q) => {
+    const s = q.resultado ? sealLine(q) : null;
+    const counts = q.resultado ? q.opcoes.map((o) => `${o.texto}: ${q.resultado.contagem[o.id]}`).join(' | ') : '';
+    const per = polls.eleitores.map((u) => {
+      const v = q.resultado && q.resultado.votos.find((x) => x.user_id === u.id);
+      return v ? v.escolhas.map((id) => optionText(q, id)).join('; ') + (v.comentario ? ` — comentário: ${v.comentario}` : '') : q.resultado ? '(não votou)' : '(oculto)';
+    });
+    return { q, seal: s ? SEAL_TEXT[s.seal] : 'Oculto (você não votou)', result: s ? s.text : '', counts, per };
+  });
+}
+
+function download(name, type, content) {
+  const a = el('a', { href: URL.createObjectURL(new Blob([content], { type })), download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function exportPollCsv(round) {
+  const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [['Bloco', 'Nº', 'Questão', 'Tipo', 'Votaram', 'Selo', 'Resultado', 'Contagem por opção', ...polls.eleitores.map((u) => u.name)]];
+  for (const x of pollExportRows(round)) {
+    rows.push([x.q.bloco, x.q.numero, x.q.titulo, x.q.tipo === 'unica' ? 'Escolha única' : 'Múltipla seleção', `${x.q.votaram} de ${x.q.eleitores}`, x.seal, x.result, x.counts, ...x.per]);
+  }
+  download(`votacao-${round.id}-${today()}.csv`, 'text/csv;charset=utf-8', `﻿${rows.map((r) => r.map(cell).join(';')).join('\r\n')}`);
+}
+
+function exportPollText(round) {
+  const lines = [
+    round.titulo,
+    round.descricao,
+    `${round.encerrada ? 'Encerrada' : 'Aberta até'} ${pollWhen(round.encerramento)}. Exportado em ${pollWhen(new Date().toISOString())}.`,
+    `Sócios que votam: ${polls.eleitores.map((u) => u.name).join(', ')}.`,
+    round.encerrada ? '' : 'ATENÇÃO: votação ainda aberta; os votos podem mudar até o encerramento.',
+  ].filter((l) => l !== undefined);
+  let bloco = null;
+  for (const x of pollExportRows(round)) {
+    if (x.q.bloco !== bloco) {
+      bloco = x.q.bloco;
+      lines.push('', bloco.toUpperCase(), '');
+    }
+    lines.push(`${x.q.numero}. ${x.q.titulo} (${x.q.tipo === 'unica' ? 'escolha única' : 'múltipla seleção'})`);
+    if (!x.q.resultado) {
+      lines.push('   Resultado oculto: você não votou nesta questão.', '');
+      continue;
+    }
+    lines.push(`   ${x.result}`);
+    for (const o of x.q.opcoes) {
+      const who = x.q.resultado.votos.filter((v) => v.escolhas.includes(o.id)).map((v) => voterName(v.user_id));
+      lines.push(`   - ${o.texto}: ${who.length}${who.length ? ` (${who.join(', ')})` : ''}`);
+    }
+    const comments = x.q.resultado.votos.filter((v) => v.comentario);
+    if (comments.length) {
+      lines.push('   Comentários:');
+      for (const v of comments) lines.push(`   * ${voterName(v.user_id)}: ${v.comentario}`);
+    }
+    lines.push('');
+  }
+  download(`votacao-${round.id}-${today()}.txt`, 'text/plain;charset=utf-8', `${lines.join('\r\n')}\r\n`);
+}
+
+function pollSummary(round) {
+  let bloco = null;
+  const rows = [];
+  for (const q of round.questoes) {
+    if (q.bloco !== bloco) {
+      bloco = q.bloco;
+      rows.push(el('li', { class: 'poll-sum-bloco' }, bloco));
+    }
+    const s = q.resultado ? sealLine(q) : null;
+    rows.push(
+      el(
+        'li',
+        null,
+        el(
+          'button',
+          {
+            class: 'poll-sum-row',
+            type: 'button',
+            onclick: () => {
+              pollUi.mode = 'questoes';
+              render();
+              requestAnimationFrame(() => {
+                const card = document.getElementById(`q-${q.id}`);
+                if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              });
+            },
+          },
+          el('span', { class: 'poll-num' }, String(q.numero)),
+          el('span', { class: 'poll-sum-main' }, el('strong', null, q.titulo), el('span', { class: 'hint' }, s ? s.text : `Resultado oculto até você votar · ${q.votaram} de ${q.eleitores} votaram`)),
+          el('span', { class: `poll-seal-pill s-${s ? s.seal : 'oculto'}` }, s ? SEAL_TEXT[s.seal] : 'oculto')
+        )
+      )
+    );
+  }
+  return el(
+    'section',
+    { class: 'poll-summary', 'aria-label': 'Resumo' },
+    el(
+      'div',
+      { class: 'toolbar' },
+      el('button', { class: 'btn', type: 'button', onclick: () => exportPollCsv(round) }, 'Exportar CSV'),
+      el('button', { class: 'btn', type: 'button', onclick: () => exportPollText(round) }, 'Exportar texto'),
+      el('span', { class: 'hint' }, round.encerrada ? 'Votação encerrada: o resultado é final.' : 'Votação aberta: o resultado ainda pode mudar.')
+    ),
+    el('ul', { class: 'poll-sum' }, rows)
+  );
+}
+
+function pollsView() {
+  if (!polls) return el('main', { class: 'polls' }, el('p', { class: 'hint empty' }, 'Carregando…'));
+  const round = currentRound();
+  if (!round) return el('main', { class: 'polls' }, el('p', { class: 'hint empty' }, 'Nenhuma rodada de votação cadastrada.'));
+  const mine = round.questoes.filter((q) => q.meu_voto).length;
+  const seg = (mode, label) =>
+    el(
+      'button',
+      {
+        type: 'button',
+        class: pollUi.mode === mode ? 'on' : null,
+        'aria-pressed': String(pollUi.mode === mode),
+        onclick: () => {
+          pollUi.mode = mode;
+          render();
+        },
+      },
+      label
+    );
+  let bloco = null;
+  const cards = [];
+  for (const q of round.questoes) {
+    if (q.bloco !== bloco) {
+      bloco = q.bloco;
+      cards.push(el('h2', { class: 'poll-bloco' }, bloco));
+    }
+    cards.push(pollCard(round, q));
+  }
+  return el(
+    'main',
+    { class: 'polls' },
+    polls.rodadas.length > 1 &&
+      el(
+        'div',
+        { class: 'toolbar' },
+        el(
+          'div',
+          { class: 'seg small', role: 'group', 'aria-label': 'Rodada' },
+          polls.rodadas.map((r) =>
+            el(
+              'button',
+              {
+                type: 'button',
+                class: r.id === round.id ? 'on' : null,
+                onclick: () => {
+                  pollUi.round = r.id;
+                  render();
+                },
+              },
+              r.titulo
+            )
+          )
+        )
+      ),
+    el(
+      'header',
+      { class: 'poll-head' },
+      el('h1', null, round.titulo),
+      round.descricao && el('p', { class: 'hint' }, round.descricao),
+      el(
+        'p',
+        { class: 'poll-status' },
+        el('span', { class: `poll-seal-pill ${round.encerrada ? 's-oculto' : 's-maioria'}` }, round.encerrada ? 'Encerrada' : 'Aberta'),
+        ` ${round.encerrada ? 'Encerrou em' : 'Encerra em'} ${pollWhen(round.encerramento)}`,
+        polls.pode_votar && ` · você votou em ${mine} de ${round.questoes.length}`,
+        !polls.pode_votar && ' · seu cadastro não está entre os sócios que votam'
+      ),
+      el('div', { class: 'seg', role: 'group', 'aria-label': 'Ver' }, seg('questoes', 'Questões'), seg('resumo', 'Resumo e exportação'))
+    ),
+    pollUi.mode === 'resumo' ? pollSummary(round) : el('div', { class: 'poll-list' }, cards)
+  );
+}
+
 // ---------- 3D: estudo preliminar da loja ----------
 
 // A moldura é criada uma vez e reaproveitada: redesenhar a tela (atualização ao vivo) não recarrega o
@@ -4732,6 +5137,7 @@ function personDialog(u) {
       },
       !self && { name: 'is_admin', label: 'Pode gerenciar pessoas (admin)', type: 'checkbox', value: u && u.is_admin },
       u && !self && { name: 'active', label: 'Acesso ativo', type: 'checkbox', value: u.active },
+      { name: 'vota', label: 'Vota nas rodadas de votação (sócio)', type: 'checkbox', value: u ? !!u.vota : true },
       u && u.passkeys > 0 && { name: 'clear_passkeys', label: `Remover as ${u.passkeys} passkey(s) desta pessoa (aparelho perdido)`, type: 'checkbox', value: false },
     ].filter(Boolean),
     onSubmit: (v) => {
@@ -4757,6 +5163,7 @@ function peopleView() {
           el('div', null, el('strong', null, u.name), el('p', { class: 'hint' }, u.email)),
           el('span', { class: 'spacer' }),
           u.is_admin ? el('span', { class: 'tag' }, 'admin') : null,
+          u.vota ? null : el('span', { class: 'tag' }, 'não vota'),
           !u.active && el('span', { class: 'tag' }, 'sem acesso'),
           el('button', { class: 'btn quiet', type: 'button', onclick: () => personDialog(u) }, 'Editar')
         )
@@ -5110,6 +5517,8 @@ function render() {
     disconnectLive();
     prunePaymentThreads(null, true); // nada de uma sessão passa para a próxima pessoa que entrar
     modelFrame = null;
+    polls = null;
+    pollUi.drafts.clear();
     finUi.selected = null;
     finUi.draft = null;
     finUi.scrollLeft = null;
@@ -5141,7 +5550,7 @@ function render() {
           view = id;
           history.replaceState(null, '', hash);
           render();
-          if (id === 'market') refresh(true); // esta aba tem dados próprios, buscados ao abrir
+          if (id === 'market' || id === 'polls') refresh(true); // estas abas têm dados próprios, buscados ao abrir
         },
       },
       label
@@ -5151,7 +5560,7 @@ function render() {
       'header',
       { class: 'top' },
       el('span', { class: 'brand' }, 'Obsoleta'),
-      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), tab('model', '3D', '#3d'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
+      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('polls', 'Votação', '#votacao'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), tab('model', '3D', '#3d'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
       el('span', { class: 'spacer' }),
       el(
         'button',
@@ -5199,7 +5608,7 @@ function render() {
   else
     root.replaceChildren(
       header,
-      view === 'refs' ? refsView() : view === 'files' ? filesView() : view === 'ledger' ? (finUi.area === 'ledger' ? ledgerView() : paymentsView()) : view === 'market' ? marketView() : view === 'books' ? booksView() : view === 'model' ? modelView() : view === 'people' ? peopleView() : tasksView()
+      view === 'refs' ? refsView() : view === 'files' ? filesView() : view === 'ledger' ? (finUi.area === 'ledger' ? ledgerView() : paymentsView()) : view === 'market' ? marketView() : view === 'books' ? booksView() : view === 'model' ? modelView() : view === 'polls' ? pollsView() : view === 'people' ? peopleView() : tasksView()
     );
 
   const board = root.querySelector('.board');
