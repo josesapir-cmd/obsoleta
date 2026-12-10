@@ -5533,6 +5533,9 @@ function render() {
   }
   if (!state) return;
   if (view === 'people' && !me.is_admin) view = 'tasks';
+  const pageY = window.scrollY;
+  const sameView = root.dataset.view === view;
+  root.dataset.view = view;
   if (view !== 'ledger' || finUi.area !== 'payments') prunePaymentThreads();
   const boardScroll = root.querySelector('.board');
   const scrollLeft = boardScroll ? boardScroll.scrollLeft : 0;
@@ -5619,9 +5622,18 @@ function render() {
   const board = root.querySelector('.board');
   if (board) board.scrollLeft = scrollLeft;
   restorePayScroll();
-  // No celular as abas rolam para o lado: garante que a aba atual esteja à vista.
+  // No celular as abas rolam para o lado: garante que a aba atual esteja à vista, rolando só a barra
+  // de abas (scrollIntoView rolaria também a página até o topo, a cada atualização da tela).
   const current = root.querySelector('.tab.on');
-  if (current && current.scrollIntoView) current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const nav = current && current.parentElement;
+  if (nav && nav.scrollWidth > nav.clientWidth) {
+    const left = current.offsetLeft - nav.offsetLeft;
+    if (left < nav.scrollLeft) nav.scrollLeft = left;
+    else if (left + current.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + current.offsetWidth - nav.clientWidth;
+  }
+  // Redesenhar não muda a rolagem vertical (votar, salvar, atualização ao vivo); trocar de aba volta ao topo.
+  if (!sameView) window.scrollTo(0, 0);
+  else if (window.scrollY !== pageY) window.scrollTo(0, pageY);
   // A conversa do pagamento é o mesmo bloco de antes do redesenho: quem estava escrevendo continua.
   if (typed && typed.isConnected && typed !== document.activeElement && typed.closest('.pay-comments') && !document.querySelector('dialog[open]')) typed.focus();
   if (focusCat != null) {
