@@ -5568,7 +5568,7 @@ function render() {
       'header',
       { class: 'top' },
       el('span', { class: 'brand' }, 'Obsoleta'),
-      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('polls', 'Votação', '#votacao'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), tab('model', '3D', '#3d'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
+      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('polls', 'Acordo de sócios', '#votacao'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), tab('model', '3D', '#3d'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
       el('span', { class: 'spacer' }),
       el(
         'button',
