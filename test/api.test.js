@@ -731,9 +731,11 @@ test('tarefas recorrentes: geram tarefas, lembram por e-mail e lançam na conta 
     assert.equal((await call('DELETE', `/recurrences/${rec}`)).status, 200);
     assert.equal((await state()).tasks[0].recurrence_id, null);
 
-    // excluir o gasto desfaz a ligação com a tarefa (que já não é de recorrência: o status fica)
+    // sem a recorrência, o mês continua sendo um pagamento (avulso): excluir o gasto o reabre
+    const orphan = (await state()).tasks[0];
+    assert.deepEqual([orphan.is_payment, orphan.has_boleto, orphan.remind], [true, false, [7, 3, 1, 0]]);
     await call('DELETE', `/expenses/${exp}`);
-    assert.deepEqual([(await state()).tasks[0].expense_id, (await state()).tasks[0].status], [null, 'done']);
+    assert.deepEqual([(await state()).tasks[0].expense_id, (await state()).tasks[0].status], [null, 'todo']);
 
     // e-mail de teste
     assert.deepEqual((await call('POST', '/mail/test', {})).body, { to: 'ana@example.com' });
@@ -1063,6 +1065,84 @@ test('arquivos: renomear tirando a extensão não estraga o download', async () 
   } finally {
     srv.close();
     try { app.locals.db.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pagamentos avulsos: lançar com fornecedor e vencimento, documentos, conta corrente e lembretes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsoleta-avulso-'));
+  const mails = [];
+  const app = createApp({ dbPath: ':memory:', uploadDir: path.join(dir, 'u'), filesDir: path.join(dir, 'f'), admin: { name: 'Ana', email: 'ana@example.com', password: 'senha-da-ana-123' }, mailer: async (m) => mails.push(m) });
+  const srv = app.listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}/api`;
+  let cookie = '';
+  const call = async (method, p, body, headers = {}) => {
+    const res = await fetch(url + p, { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'obsoleta', cookie, ...headers }, body: Buffer.isBuffer(body) ? body : body ? JSON.stringify(body) : undefined });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  try {
+    await call('POST', '/login', { email: 'ana@example.com', password: 'senha-da-ana-123' });
+    const beto = (await call('POST', '/users', { name: 'Beto', email: 'beto@example.com', password: 'senha-do-beto-123' })).body.id;
+    const cat = (await call('POST', '/categories', { name: 'Obra' })).body.id;
+    const arq = (await call('POST', '/suppliers', { name: 'Estúdio de arquitetura', pix_type: 'email', pix_key: 'financeiro@estudio.example', pix_holder: 'Estúdio Ltda' })).body.id;
+    const state = async () => (await call('GET', '/state')).body;
+
+    // validações
+    assert.equal((await call('POST', '/payments', { category_id: cat, due_date: '2030-03-10' })).status, 400); // sem descrição
+    assert.equal((await call('POST', '/payments', { title: 'Parcela', category_id: cat })).status, 400); // sem vencimento
+    assert.equal((await call('POST', '/payments', { title: 'Parcela', category_id: cat, due_date: '2030-03-10', amount_cents: -1 })).status, 400);
+    assert.equal((await call('POST', '/payments', { title: 'Parcela', category_id: cat, due_date: '2030-03-10', supplier_id: 999 })).status, 400);
+    assert.equal((await call('POST', '/payments', { title: 'Parcela', category_id: cat, due_date: '2030-03-10', remind: [2] })).status, 400);
+
+    const id = (await call('POST', '/payments', { title: 'Projeto de arquitetura — parcela 2/4', category_id: cat, due_date: '2030-03-10', amount_cents: 850000, supplier_id: arq, assignees: [beto] })).body.id;
+    let t = (await state()).tasks.find((x) => x.id === id);
+    assert.deepEqual(
+      [t.is_payment, t.recurrence_id, t.supplier_id, t.has_boleto, t.remind, t.amount_cents, t.due_date, t.occurrence_date, t.status, t.assignees],
+      [true, null, arq, false, [3, 0, -1], 850000, '2030-03-10', '2030-03-10', 'todo', [beto]]
+    );
+
+    // lembrete com a chave PIX do fornecedor e sem falar em boleto
+    await app.locals.tick(new Date('2030-03-07T15:00:00Z'));
+    assert.equal(mails[0].subject, 'Projeto de arquitetura — parcela 2/4 vence em 3 dias (10/03)');
+    assert.match(mails[0].text, /PIX de Estúdio de arquitetura \(e-mail\): financeiro@estudio\.example — titular: Estúdio Ltda/);
+    assert.deepEqual(mails[0].to, ['beto@example.com']);
+
+    // ajustes: descrição, valor, vencimento, forma, lembretes
+    assert.equal((await call('PATCH', `/payments/${id}`, { title: '' })).status, 400);
+    assert.equal((await call('PATCH', `/payments/${id}`, { title: 'Arquitetura — parcela 2/4', amount_cents: 900000, due_date: '2030-03-12', has_boleto: true, remind: [0] })).status, 200);
+    t = (await state()).tasks.find((x) => x.id === id);
+    assert.deepEqual([t.title, t.amount_cents, t.due_date, t.has_boleto, t.remind], ['Arquitetura — parcela 2/4', 900000, '2030-03-12', true, [0]]);
+    mails.length = 0;
+    await app.locals.tick(new Date('2030-03-12T15:00:00Z'));
+    assert.equal(mails[0].subject, 'Arquitetura — parcela 2/4 vence hoje (12/03) — falta o boleto');
+
+    // documentos e registro em nome de um sócio: vai para a conta corrente e conclui; excluir o gasto reabre
+    const up = await fetch(`${url}/payments/${id}/files?kind=comprovante`, { method: 'POST', headers: { 'X-Requested-With': 'obsoleta', 'X-File-Name': 'pix.pdf', cookie }, body: Buffer.from('%PDF') });
+    assert.equal(up.status, 201);
+    const exp = (await call('POST', '/expenses', { date: '2030-03-12', description: 'Arquitetura — parcela 2/4', amount_cents: 900000, paid_by: beto, task_id: id })).body.id;
+    let s = await state();
+    assert.deepEqual([s.tasks.find((x) => x.id === id).status, s.tasks.find((x) => x.id === id).expense_id, s.expenses[0].paid_by], ['done', exp, beto]);
+    await call('DELETE', `/expenses/${exp}`);
+    assert.equal((await state()).tasks.find((x) => x.id === id).status, 'todo');
+    assert.equal((await call('PATCH', `/payments/${id}`, { paid_company: true, paid_amount_cents: 900000, paid_date: '2030-03-12' })).status, 200);
+    assert.equal((await state()).tasks.find((x) => x.id === id).status, 'done');
+
+    // tarefa comum não vira pagamento; num pagamento mensal, fornecedor e forma são os da recorrência
+    const comum = (await call('POST', '/tasks', { category_id: cat, title: 'Comprar tinta' })).body.id;
+    assert.equal((await call('PATCH', `/payments/${comum}`, { amount_cents: 100 })).status, 404);
+    const rec = (await call('POST', '/recurrences', { title: 'Aluguel', category_id: cat, first_due: '2030-03-20' })).body.id;
+    const mes = (await call('POST', `/recurrences/${rec}/open`, { due: '2030-03-20' })).body.id;
+    assert.equal((await call('PATCH', `/payments/${mes}`, { supplier_id: arq })).status, 400);
+    assert.equal((await call('PATCH', `/payments/${mes}`, { amount_cents: 500000 })).status, 200);
+
+    // excluir o fornecedor solta o pagamento, que continua existindo
+    await call('DELETE', `/suppliers/${arq}`);
+    assert.equal((await state()).tasks.find((x) => x.id === id).supplier_id, null);
+  } finally {
+    srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

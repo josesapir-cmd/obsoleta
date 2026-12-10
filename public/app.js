@@ -1008,23 +1008,24 @@ function depList(label, tasks, close) {
 }
 
 function paymentInfo(t) {
-  // Pagamento cuja recorrência foi excluída: sai da grade, mas os documentos continuam à mão aqui.
-  const orphan = t.recurrence_id == null;
+  // Tarefa comum com documentos de pagamento (dados antigos): os documentos continuam à mão aqui.
+  const orphan = !isPayment(t);
+  const kind = t.recurrence_id != null ? 'Pagamento recorrente' : 'Pagamento avulso';
   const paid = paidInfo(t);
   return el(
     'p',
     { class: 'pay-info' },
-    el('span', { 'aria-hidden': 'true' }, '↻'),
+    el('span', { 'aria-hidden': 'true' }, t.recurrence_id != null ? '↻' : 'R$'),
     el(
       'span',
       null,
       paid
         ? paid.bare
-          ? 'Pagamento recorrente · concluído sem registro de pagamento.'
+          ? `${kind} · concluído sem registro de pagamento.`
           : `Pago: ${money(paid.amount)} ${paid.company ? 'pela conta da empresa' : `por ${paid.by}`} em ${fmtDate(paid.date)}${paid.company ? '.' : ', lançado na conta corrente.'}`
         : orphan
-          ? 'Pagamento de uma recorrência excluída.'
-          : `Pagamento recorrente · ${TONES[payTone(t)].toLowerCase()}${t.amount_cents ? ` · valor previsto ${money(t.amount_cents)}` : ''}`,
+          ? 'Documentos de pagamento.'
+          : `${kind} · ${TONES[payTone(t)].toLowerCase()}${t.amount_cents ? ` · valor previsto ${money(t.amount_cents)}` : ''}`,
       t.docs.map((f) => el('span', { class: 'attach' }, ' ', el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', title: `${f.kind} · ${fmtSize(f.size)}` }, `📎 ${f.name}`)))
     )
   );
@@ -1039,10 +1040,10 @@ function taskView(t) {
     title: t.title,
     onEdit: () => taskDialog(t),
     actions: (close) => {
-      const isPayment = t.recurrence_id != null;
-      const recorded = isPayment && paidInfo(t) && !paidInfo(t).bare; // desfazer é pelo painel do pagamento
+      const payment = isPayment(t);
+      const recorded = payment && paidInfo(t) && !paidInfo(t).bare; // desfazer é pelo painel do pagamento
       return [
-        isPayment &&
+        payment &&
           el(
             'button',
             {
@@ -1059,9 +1060,9 @@ function taskView(t) {
           el(
             'button',
             {
-              class: `btn${t.status === 'done' || isPayment ? '' : ' done'}`,
+              class: `btn${t.status === 'done' || payment ? '' : ' done'}`,
               type: 'button',
-              title: isPayment && t.status !== 'done' ? 'Conclui sem registrar pagamento nem lançar na conta corrente' : null,
+              title: payment && t.status !== 'done' ? 'Conclui sem registrar pagamento nem lançar na conta corrente' : null,
               onclick: async () => {
                 try {
                   if (!(await setStatus(t, t.status === 'done' ? 'todo' : 'done'))) return;
@@ -1071,7 +1072,7 @@ function taskView(t) {
                 close();
               },
             },
-            t.status === 'done' ? 'Reabrir' : isPayment ? 'Concluir sem registrar' : '✓ Concluir'
+            t.status === 'done' ? 'Reabrir' : payment ? 'Concluir sem registrar' : '✓ Concluir'
           ),
       ];
     },
@@ -1093,7 +1094,7 @@ function taskView(t) {
           ? t.assignees.map((id) => userById(id) && el('span', { class: 'person' }, avatar(id), userById(id).name))
           : el('span', { class: 'hint' }, 'Sem responsável')
       ),
-      (t.recurrence_id != null || t.docs.length > 0) && paymentInfo(t),
+      (isPayment(t) || t.docs.length > 0) && paymentInfo(t),
       t.description ? el('p', { class: 'rich' }, richText(t.description)) : el('p', { class: 'hint' }, 'Sem descrição.'),
       depList('Depende de', t.depends_on.map(taskById).filter(Boolean), close),
       depList('Libera ao ser concluída', dependents(t), close)
@@ -1132,7 +1133,7 @@ function mentionsDialog() {
     const item = (m.kind === 'task' ? state.tasks : state.refs).find((x) => x.id === m.target_id);
     dlg.close();
     if (!item) return toast('Esse item não existe mais.');
-    if (m.kind === 'task') item.recurrence_id != null ? openPayment(item, true) : taskView(item);
+    if (m.kind === 'task') isPayment(item) ? openPayment(item, true) : taskView(item);
     else refView(item);
   };
   const dlg = el(
@@ -1343,7 +1344,7 @@ function openActivityTarget(a) {
     return go('ledger', '#conta');
   }
   if (a.kind === 'payments') {
-    const t = state.tasks.find((x) => x.id === a.target_id && x.recurrence_id != null);
+    const t = state.tasks.find((x) => x.id === a.target_id && isPayment(x));
     if (!t) return toast('Esse pagamento não existe mais.');
     return openPayment(t);
   }
@@ -1632,7 +1633,7 @@ function card(t) {
           title: t.status === 'done' ? 'Reabrir tarefa' : 'Marcar como concluída',
           onclick: async () => {
             // Pagamento recorrente: registrar, conferir e desfazer são pelo painel do mês, no Financeiro.
-            if (t.recurrence_id != null && (t.status !== 'done' || !paidInfo(t).bare)) return openPayment(t);
+            if (isPayment(t) && (t.status !== 'done' || !paidInfo(t).bare)) return openPayment(t);
             // Reabrir é raro e costuma ser engano: pede confirmação. Concluir é direto, com "Desfazer".
             if (t.status === 'done') {
               if (!confirm(`Reabrir a tarefa “${t.title}”? Ela volta para “A fazer”.`)) return;
@@ -1670,7 +1671,12 @@ function card(t) {
         STATUS[t.status]
       ),
       t.due_date && el('span', { class: `due${overdue ? ' overdue' : ''}` }, overdue ? `Atrasada · ${fmtDate(t.due_date)}` : fmtDate(t.due_date)),
-      t.recurrence_id != null && el('span', { class: 'due', title: `Pagamento recorrente: ${TONES[payTone(t)].toLowerCase()}` }, t.amount_cents ? `↻ ${money(t.amount_cents)}` : '↻'),
+      isPayment(t) &&
+        el(
+          'span',
+          { class: 'due', title: `${t.recurrence_id != null ? 'Pagamento recorrente' : 'Pagamento avulso'}: ${TONES[payTone(t)].toLowerCase()}` },
+          t.recurrence_id != null ? (t.amount_cents ? `↻ ${money(t.amount_cents)}` : '↻') : t.amount_cents ? money(t.amount_cents) : 'R$'
+        ),
       t.comments > 0 && el('span', { class: 'due', title: 'Comentários' }, `💬 ${t.comments}`),
       el('span', { class: 'spacer' }),
       el('span', { class: 'avatars' }, t.assignees.map(avatar))
@@ -2299,6 +2305,53 @@ function suppliersDialog() {
   dlg.showModal();
 }
 
+// Pagamento que não se repete (uma parcela de projeto, um serviço pontual), no mesmo esquema dos mensais.
+function oneOffDialog(t) {
+  if (!state.categories.length) return toast('Crie uma categoria no quadro de tarefas antes.');
+  const people = state.users.filter((u) => u.active || (t && t.assignees.includes(u.id)));
+  // Categoria no quadro: a dos pagamentos, se houver uma assim chamada; senão a da primeira recorrência.
+  const guess = (state.categories.find((c) => /pagament|financ/i.test(c.name)) || state.categories.find((c) => state.recurrences[0] && c.id === state.recurrences[0].category_id) || state.categories[0]).id;
+  const paid = t && paidInfo(t);
+  formDialog({
+    title: t ? 'Editar pagamento avulso' : 'Novo pagamento avulso',
+    submit: t ? 'Salvar' : 'Lançar pagamento',
+    fields: [
+      { name: 'title', label: 'O que é', value: t ? t.title : '', required: true, placeholder: 'Ex.: Projeto de arquitetura — parcela 2/4' },
+      {
+        name: 'supplier_id',
+        label: 'Fornecedor',
+        type: 'select',
+        numeric: true,
+        value: (t && t.supplier_id) || 0,
+        options: [[0, '— Nenhum —'], ...state.suppliers.map((x) => [x.id, x.pix_key ? `${x.name} · PIX ${PIX_KINDS[x.pix_type]}` : `${x.name} · sem PIX`])],
+        hint: state.suppliers.length ? 'Com PIX cadastrado, a chave aparece no pagamento, pronta para copiar.' : 'Nenhum fornecedor cadastrado ainda: cadastre em Fornecedores.',
+      },
+      { name: 'amount', label: 'Valor (R$)', value: t && t.amount_cents ? fmtAmount(t.amount_cents) : '', placeholder: '0,00', inputMode: 'decimal', hint: 'Opcional. O valor efetivamente pago é informado ao registrar o pagamento.' },
+      { name: 'due_date', label: 'Vencimento', type: 'date', value: t ? t.due_date : today(), required: true },
+      { name: 'method', label: 'Forma de pagamento', type: 'select', value: t && t.has_boleto ? 'boleto' : 'pix', options: [['pix', 'PIX ou transferência'], ['boleto', 'Boleto']] },
+      { name: 'assignees', label: 'Responsáveis', type: 'checks', value: t ? t.assignees : [me.id], options: people.map((u) => [u.id, u.name]) },
+      { name: 'remind', label: 'Lembretes por e-mail aos responsáveis', type: 'checks', value: t ? t.remind || [] : [3, 0, -1], options: REMINDERS },
+      { name: 'category_id', label: 'Categoria no quadro', type: 'select', numeric: true, value: t ? t.category_id : guess, options: state.categories.map((c) => [c.id, c.name]) },
+      { name: 'description', label: 'Observação', type: 'textarea', value: t ? t.description : '' },
+    ],
+    onSubmit: async ({ amount, method, supplier_id, category_id, assignees, description, ...v }) => {
+      v.amount_cents = amount.trim() ? parseMoney(amount) : null;
+      v.has_boleto = method === 'boleto';
+      v.supplier_id = supplier_id || null;
+      if (t) {
+        await api('PATCH', `/payments/${t.id}`, v);
+        await api('PATCH', `/tasks/${t.id}`, { category_id, assignees, description });
+        return;
+      }
+      const { id } = await api('POST', '/payments', { ...v, category_id, assignees, description });
+      finUi.selected = `t:${id}`;
+      requestAnimationFrame(revealPanel);
+    },
+    onDelete: t ? () => api('DELETE', `/tasks/${t.id}`) : null,
+    deleteLabel: paid && paid.expense ? 'Excluir pagamento (o gasto fica na conta corrente)' : 'Excluir pagamento',
+  });
+}
+
 // A chave PIX de quem recebe, dentro do passo "Pagamento" do mês.
 function pixBox(r) {
   const x = r && r.supplier_id ? supplierById(r.supplier_id) : null;
@@ -2326,8 +2379,8 @@ function pixBox(r) {
       { class: 'pay-pix-actions' },
       x
         ? el('button', { class: 'btn', type: 'button', onclick: () => supplierDialog(x) }, 'Cadastrar a chave')
-        : el('button', { class: 'btn', type: 'button', onclick: () => supplierDialog(null, (id) => api('PATCH', `/recurrences/${r.id}`, { supplier_id: id })) }, 'Cadastrar fornecedor'),
-      !x && state.suppliers.length > 0 && el('button', { class: 'linklike', type: 'button', onclick: () => recurrenceDialog(r) }, 'ou escolher um já cadastrado')
+        : el('button', { class: 'btn', type: 'button', onclick: () => supplierDialog(null, (id) => api('PATCH', r.oneOff ? `/payments/${r.task.id}` : `/recurrences/${r.id}`, { supplier_id: id })) }, 'Cadastrar fornecedor'),
+      !x && state.suppliers.length > 0 && el('button', { class: 'linklike', type: 'button', onclick: () => (r.oneOff ? oneOffDialog(r.task) : recurrenceDialog(r)) }, 'ou escolher um já cadastrado')
     )
   );
 }
@@ -2432,7 +2485,12 @@ const dayMonth = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
 const fmtAmount = (cents) => (cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 });
 const docsOf = (t, kind) => t.docs.filter((d) => d.kind === kind);
 const recurrenceOf = (t) => state.recurrences.find((r) => r.id === t.recurrence_id);
-const paymentOfExpense = (e) => state.tasks.find((t) => t.expense_id === e.id && t.recurrence_id != null);
+// Pagamento: um mês de uma recorrência ou um pagamento avulso.
+const isPayment = (t) => t.recurrence_id != null || t.is_payment;
+// Condições de um pagamento: as da recorrência, ou as do próprio pagamento avulso (mesmo formato).
+const payTerms = (t) =>
+  t.recurrence_id != null ? recurrenceOf(t) : { oneOff: true, task: t, title: t.title, has_boleto: !!t.has_boleto, remind: t.remind || [], supplier_id: t.supplier_id, amount_cents: t.amount_cents };
+const paymentOfExpense = (e) => state.tasks.find((t) => t.expense_id === e.id && isPayment(t));
 const paymentMonth = (t) => (t.occurrence_date || t.due_date || '').slice(0, 7);
 
 function shiftDays(iso, n) {
@@ -2455,7 +2513,7 @@ function payTone(t) {
   const paid = paidInfo(t);
   if (paid) return paid.bare ? 'concluido' : docsOf(t, 'comprovante').length ? 'pago' : 'semComprovante';
   if (t.due_date && t.due_date < today()) return 'atrasado';
-  const r = recurrenceOf(t);
+  const r = payTerms(t);
   return r && r.has_boleto && !docsOf(t, 'boleto').length ? 'boleto' : 'pagar';
 }
 
@@ -2479,7 +2537,7 @@ function selectedPayment() {
   const k = finUi.selected || '';
   if (k.startsWith('t:')) {
     const t = taskById(Number(k.slice(2)));
-    return t && t.recurrence_id != null ? { key: k, task: t, rec: recurrenceOf(t), tone: payTone(t) } : null;
+    return t && isPayment(t) ? { key: k, task: t, rec: payTerms(t), tone: payTone(t) } : null;
   }
   if (k.startsWith('p:')) {
     const [, id, due] = k.split(':');
@@ -2501,7 +2559,7 @@ function openPayment(t, toComments = false) {
   view = 'ledger';
   finUi.area = 'payments';
   finUi.selected = `t:${t.id}`;
-  finUi.reveal = paymentMonth(t) || null; // a linha do tempo rola até o mês do pagamento
+  finUi.reveal = t.recurrence_id != null ? paymentMonth(t) : null; // a linha do tempo rola até o mês do pagamento
   history.replaceState(null, '', '#pagamentos');
   render();
   if (!toComments) return revealPanel();
@@ -2802,10 +2860,10 @@ function payDraft(t) {
 
 function reminderLines(t, r, paid) {
   if (!state.mail_enabled) return ['O envio de e-mail não está configurado no servidor: nenhum lembrete sai.'];
-  if (!r || !r.remind.length) return ['Esta recorrência está sem lembretes. Edite-a para ligar.'];
+  if (!r || !r.remind.length) return [r && r.oneOff ? 'Este pagamento está sem lembretes. Edite-o para ligar.' : 'Esta recorrência está sem lembretes. Edite-a para ligar.'];
   if (paid) {
     return paid.bare || docsOf(t, 'comprovante').length
-      ? ['Nenhum lembrete pendente: este mês está completo.']
+      ? [`Nenhum lembrete pendente: este ${r.oneOff ? 'pagamento' : 'mês'} está completo.`]
       : ['No dia seguinte ao pagamento: pede o comprovante a quem pagou (uma vez só).'];
   }
   const who = t.assignees.map((id) => (userById(id) || {}).name).filter(Boolean).join(', ') || 'todos os sócios';
@@ -2821,7 +2879,7 @@ function reminderLines(t, r, paid) {
 }
 
 function paymentPanel(sel) {
-  if (!sel) return el('aside', { class: 'pay-panel', 'aria-label': 'Pagamento selecionado' }, el('p', { class: 'hint' }, 'Escolha um mês na grade para ver o boleto, o pagamento e o comprovante.'));
+  if (!sel) return el('aside', { class: 'pay-panel', 'aria-label': 'Pagamento selecionado' }, el('p', { class: 'hint' }, 'Escolha um mês na grade ou um pagamento avulso para ver o boleto, o pagamento e o comprovante.'));
   const r = sel.rec;
   const head = (title, meta) =>
     el(
@@ -2928,8 +2986,14 @@ function paymentPanel(sel) {
     'aside',
     { class: 'pay-panel', 'aria-label': 'Pagamento selecionado', ...paymentDrop(sel) },
     head(t.title, [t.due_date ? `Vence em ${fmtDate(t.due_date)}` : 'Sem vencimento', `responsável: ${names || 'ninguém'}`].join(' · ')),
-    el('button', { class: 'linklike pay-open-task', type: 'button', title: 'Descrição, dependências e edição da tarefa deste mês', onclick: () => taskView(t) }, 'Abrir a tarefa deste mês'),
+    el(
+      'div',
+      { class: 'pay-links' },
+      r && r.oneOff && el('button', { class: 'linklike', type: 'button', onclick: () => oneOffDialog(t) }, 'Editar pagamento'),
+      el('button', { class: 'linklike', type: 'button', title: 'Descrição, dependências e edição da tarefa', onclick: () => taskView(t) }, r && r.oneOff ? 'Abrir a tarefa' : 'Abrir a tarefa deste mês')
+    ),
     !paid &&
+      !(r && r.oneOff) &&
       el(
         'details',
         {
@@ -3012,7 +3076,7 @@ function paymentsView() {
   for (let ym = firstYm < ymAdd(now, -24) ? ymAdd(now, -24) : firstYm; ym <= lastYm; ym = ymAdd(ym, 1)) months.push(ym);
   const recs = [...state.recurrences].sort((a, b) => Number(b.active) - Number(a.active));
   const pending = state.tasks
-    .filter((t) => t.recurrence_id != null)
+    .filter(isPayment)
     .map((t) => ({ t, tone: payTone(t) }))
     .filter((x) => x.tone !== 'pago' && x.tone !== 'concluido')
     .sort((a, b) => (a.t.due_date || '9').localeCompare(b.t.due_date || '9'));
@@ -3063,6 +3127,70 @@ function paymentsView() {
     );
   };
 
+  // Avulsos: os em aberto e os resolvidos há pouco; o resto só ao pedir.
+  const oneOffs = state.tasks.filter((t) => t.recurrence_id == null && t.is_payment).sort((a, b) => (b.due_date || '').localeCompare(a.due_date || ''));
+  const recent = (t) => !['pago', 'concluido'].includes(payTone(t)) || (t.due_date || '') >= shiftDays(today(), -60) || (sel && sel.task === t);
+  const shownOneOffs = finUi.allOneOffs ? oneOffs : oneOffs.filter(recent);
+  const oneOffRow = (t) => {
+    const tone = payTone(t);
+    const paid = paidInfo(t);
+    const supplier = supplierById(t.supplier_id);
+    const on = !!sel && sel.key === `t:${t.id}`;
+    const amount = paid && !paid.bare ? paid.amount : t.amount_cents;
+    return el(
+      'li',
+      null,
+      el(
+        'button',
+        {
+          class: `pay-oneoff${on ? ' on' : ''}`,
+          type: 'button',
+          'aria-pressed': String(on),
+          ...paymentDrop({ key: `t:${t.id}`, task: t, rec: payTerms(t) }),
+          onclick: () => {
+            finUi.selected = `t:${t.id}`;
+            render();
+            revealPanel();
+          },
+        },
+        el(
+          'span',
+          { class: 'pay-oneoff-main' },
+          el('strong', null, t.title),
+          el('span', { class: 'hint' }, [supplier && supplier.name, paid && !paid.bare ? `pago em ${fmtDate(paid.date)}` : t.due_date && `vence ${fmtDate(t.due_date)}`].filter(Boolean).join(' · '))
+        ),
+        el('span', { class: `pay-badge t-${tone}` }, TONES[tone]),
+        el('span', { class: 'pay-amount' }, amount ? money(amount) : 'sem valor')
+      )
+    );
+  };
+  const oneOffSection = el(
+    'section',
+    { class: 'pay-oneoffs', 'aria-label': 'Pagamentos avulsos' },
+    el(
+      'div',
+      { class: 'pay-head' },
+      el('h2', null, 'Pagamentos avulsos'),
+      el('button', { class: 'btn', type: 'button', onclick: () => oneOffDialog(null) }, '+ Avulso')
+    ),
+    oneOffs.length === 0
+      ? el('p', { class: 'hint pay-oneoff-empty' }, 'O que não se repete: uma parcela de projeto, um serviço pontual. Fica aqui, com boleto ou PIX, comprovante e lançamento na conta corrente, como os mensais.')
+      : el('ul', null, shownOneOffs.map(oneOffRow)),
+    oneOffs.length > shownOneOffs.length &&
+      el(
+        'button',
+        {
+          class: 'linklike pay-oneoff-more',
+          type: 'button',
+          onclick: () => {
+            finUi.allOneOffs = true;
+            render();
+          },
+        },
+        `Mostrar também os ${oneOffs.length - shownOneOffs.length} pagos há mais de dois meses`
+      )
+  );
+
   const summary = [['atrasado', 'atrasado'], ['boleto', 'aguardando boleto'], ['pagar', 'a pagar'], ['semComprovante', 'sem comprovante']]
     .map(([tone, label]) => [tone, label, pending.filter((x) => x.tone === tone).length])
     .filter(([, , count]) => count > 0);
@@ -3079,22 +3207,26 @@ function paymentsView() {
         'div',
         { class: 'pay-summary' },
         summary.map(([tone, label, count]) => el('span', { class: `pay-badge t-${tone}` }, el('strong', null, String(count)), ` ${label}`)),
-        state.recurrences.length > 0 && !summary.length && el('span', { class: 'pay-badge t-pago' }, 'Tudo em dia')
+        (state.recurrences.length > 0 || oneOffs.length > 0) && !summary.length && el('span', { class: 'pay-badge t-pago' }, 'Tudo em dia')
       )
     ),
     el(
       'div',
       { class: 'toolbar' },
       el('button', { class: 'btn primary', type: 'button', onclick: () => recurrenceDialog(null) }, '+ Pagamento recorrente'),
+      el('button', { class: 'btn', type: 'button', onclick: () => oneOffDialog(null) }, '+ Pagamento avulso'),
       state.recurrences.length > 0 && el('button', { class: 'btn', type: 'button', onclick: recurrencesDialog }, 'Recorrências e e-mail'),
       el('button', { class: 'btn', type: 'button', onclick: suppliersDialog }, `Fornecedores${state.suppliers.length ? ` (${state.suppliers.length})` : ''}`),
     ),
-    state.recurrences.length === 0
-      ? el('p', { class: 'hint empty' }, 'Nenhum pagamento recorrente ainda. Cadastre o aluguel e o condomínio: cada mês vira um pagamento com espaço para o boleto, o registro de quem pagou e o comprovante.')
-      : el(
-          'div',
-          { class: 'pay-layout' },
-          el(
+    el(
+      'div',
+      { class: 'pay-layout' },
+      el(
+        'div',
+        { class: 'pay-main' },
+        state.recurrences.length === 0
+          ? el('p', { class: 'hint pay-grid pay-grid-empty' }, 'Nenhum pagamento recorrente ainda. Cadastre o aluguel e o condomínio: cada mês vira um pagamento com espaço para o boleto, o registro de quem pagou e o comprovante.')
+          : el(
             'section',
             { class: 'pay-grid', 'aria-label': 'Pagamentos por mês' },
             el(
@@ -3140,8 +3272,10 @@ function paymentsView() {
             ),
             el('p', { class: 'pay-legend hint' }, 'Em cada mês: a situação, o valor e os documentos. ', pill(true, 'boleto'), ' anexado ', pill(false, 'boleto'), ' falta', el('span', { class: 'pay-drop-tip' }, ' · No computador, arraste o boleto ou o comprovante para cima do mês.'))
           ),
-          paymentPanel(sel)
-        )
+        oneOffSection
+      ),
+      paymentPanel(sel)
+    )
   );
 }
 
@@ -3195,7 +3329,7 @@ function expenseDialog(e) {
       }
     },
     onDelete: e ? () => api('DELETE', `/expenses/${e.id}`) : null,
-    deleteLabel: payment ? 'Excluir gasto (desfaz o pagamento do mês)' : 'Excluir gasto',
+    deleteLabel: payment ? `Excluir gasto (desfaz o pagamento${payment.recurrence_id != null ? ' do mês' : ''})` : 'Excluir gasto',
   });
 }
 
@@ -3257,7 +3391,7 @@ function expenseRow(e) {
         { class: 'exp-meta hint' },
         payer && el('span', { class: 'person' }, avatar(e.paid_by), payer.name),
         e.settled_at && el('span', { class: 'tag' }, 'acertado'),
-        payment && el('button', { class: 'btn quiet small', type: 'button', title: 'Abrir o pagamento deste mês', onclick: () => openPayment(payment) }, '↻ pagamento do mês'),
+        payment && el('button', { class: 'btn quiet small', type: 'button', title: 'Abrir o pagamento', onclick: () => openPayment(payment) }, payment.recurrence_id != null ? '↻ pagamento do mês' : 'ver pagamento'),
         payment && docsOf(payment, 'comprovante').map((f) => el('span', { class: 'attach' }, el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', title: fmtSize(f.size) }, `📎 ${f.name}`))),
         e.files.map((f) =>
           el(

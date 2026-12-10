@@ -654,6 +654,12 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (!db.prepare('PRAGMA table_info(recurrences)').all().some((c) => c.name === 'supplier_id')) {
       db.exec('ALTER TABLE recurrences ADD COLUMN supplier_id INTEGER');
     }
+    // Pagamento avulso: tarefa marcada como pagamento, sem recorrência, com fornecedor, forma e lembretes
+    // próprios. Nos pagamentos mensais esses campos ficam vazios e valem os da recorrência.
+    const cols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    for (const [col, type] of [['is_payment', 'INTEGER NOT NULL DEFAULT 0'], ['supplier_id', 'INTEGER'], ['has_boleto', 'INTEGER'], ['remind', 'TEXT']]) {
+      if (!cols.includes(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${type}`);
+    }
     // Adapta o que já foi lançado no modelo anterior (roda a cada partida; só age no que falta):
     // 1) cada tarefa recorrente passa a saber de qual vencimento ela é;
     db.exec(`UPDATE tasks SET occurrence_date = COALESCE((SELECT due_date FROM recurrence_runs r WHERE r.task_id = tasks.id), due_date)
@@ -1105,11 +1111,16 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       categories: q('SELECT id, name, color FROM categories ORDER BY position, id').all(),
       tasks: q(
         `SELECT id, category_id, title, description, status, due_date, created_by, recurrence_id, amount_cents, expense_id,
-                occurrence_date, paid_company, paid_amount_cents, paid_date
+                occurrence_date, paid_company, paid_amount_cents, paid_date, is_payment, supplier_id, has_boleto, remind
          FROM tasks ORDER BY position, id`
       )
         .all()
-        .map((t) => ({ ...t, paid_company: !!t.paid_company, docs: docs.get(t.id) || [], assignees: assignees.get(t.id) || [], depends_on: deps.get(t.id) || [], comments: counts.get(`task:${t.id}`) || 0 })),
+        .map((t) => ({
+          ...t,
+          is_payment: !!t.is_payment,
+          has_boleto: t.has_boleto == null ? null : !!t.has_boleto,
+          remind: t.remind == null ? null : t.remind ? t.remind.split(',').map(Number) : [],
+          paid_company: !!t.paid_company, docs: docs.get(t.id) || [], assignees: assignees.get(t.id) || [], depends_on: deps.get(t.id) || [], comments: counts.get(`task:${t.id}`) || 0 })),
       themes: q('SELECT id, name FROM themes ORDER BY position, id').all(),
       folders: q('SELECT id, name FROM folders ORDER BY position, id').all(),
       expenses: q('SELECT id, date, description, amount_cents, paid_by, note, settled_at, created_by FROM expenses ORDER BY date DESC, id DESC')
@@ -1691,10 +1702,14 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       }
     };
     const tasks = q(
-      `SELECT t.id, t.title, t.status, t.due_date, t.amount_cents, t.expense_id, t.paid_company, t.paid_date, r.remind, r.has_boleto,
-              s.name AS supplier, s.pix_type, s.pix_key, s.pix_holder
-       FROM tasks t JOIN recurrences r ON r.id = t.recurrence_id LEFT JOIN suppliers s ON s.id = r.supplier_id
-       WHERE t.due_date IS NOT NULL AND r.remind <> ''`
+      `SELECT * FROM (
+         SELECT t.id, t.title, t.status, t.due_date, t.amount_cents, t.expense_id, t.paid_company, t.paid_date,
+                COALESCE(r.remind, t.remind, '') AS remind, COALESCE(r.has_boleto, t.has_boleto, 0) AS has_boleto,
+                s.name AS supplier, s.pix_type, s.pix_key, s.pix_holder
+         FROM tasks t LEFT JOIN recurrences r ON r.id = t.recurrence_id
+         LEFT JOIN suppliers s ON s.id = COALESCE(r.supplier_id, t.supplier_id)
+         WHERE t.due_date IS NOT NULL AND (t.recurrence_id IS NOT NULL OR t.is_payment = 1)
+       ) WHERE remind <> ''`
     ).all();
     for (const t of tasks) {
       const has = (kind) => !!q('SELECT 1 FROM payment_files WHERE task_id = ? AND kind = ? LIMIT 1').get(t.id, kind);
@@ -1709,7 +1724,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
         const payer = expense && q('SELECT name, email FROM users WHERE id = ? AND active = 1').get(expense.paid_by);
         await send(t, [RECEIPT_REMINDER], payer ? [payer] : assignees, `${t.title}: falta anexar o comprovante`, [
           `${t.title} consta como pago em ${brDate(paidOn)}, mas o comprovante ainda não foi anexado.`,
-          'Anexe em Financeiro → Pagamentos, no mês correspondente.',
+          'Anexe em Financeiro → Pagamentos.',
         ]);
         continue;
       }
@@ -1827,7 +1842,11 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const id = intId(req.params.id);
     const cur = q('SELECT title FROM recurrences WHERE id = ?').get(id);
     if (cur) {
-      q('UPDATE tasks SET recurrence_id = NULL WHERE recurrence_id = ?').run(id);
+      // Os meses já abertos continuam sendo pagamentos, agora avulsos, com o fornecedor e a forma que tinham.
+      q(
+        `UPDATE tasks SET is_payment = 1, supplier_id = (SELECT supplier_id FROM recurrences WHERE id = ?), has_boleto = (SELECT has_boleto FROM recurrences WHERE id = ?),
+         remind = (SELECT remind FROM recurrences WHERE id = ?), recurrence_id = NULL WHERE recurrence_id = ?`
+      ).run(id, id, id, id);
       q('DELETE FROM recurrences WHERE id = ?').run(id);
       log(req, 'excluiu a tarefa recorrente', 'recurrences', null, cur.title);
     }
@@ -1884,6 +1903,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (cur) {
       tx(() => {
         q('UPDATE recurrences SET supplier_id = NULL WHERE supplier_id = ?').run(cur.id);
+        q('UPDATE tasks SET supplier_id = NULL WHERE supplier_id = ?').run(cur.id);
         q('DELETE FROM suppliers WHERE id = ?').run(cur.id);
         log(req, 'excluiu o fornecedor', 'suppliers', null, cur.name);
       });
@@ -1916,15 +1936,64 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   // ---------- pagamentos mensais: valor e vencimento do mês, documentos, pagamento pela empresa ----------
 
   function paymentTask(id) {
-    const t = q('SELECT * FROM tasks WHERE id = ? AND recurrence_id IS NOT NULL').get(intId(id));
+    const t = q('SELECT * FROM tasks WHERE id = ? AND (recurrence_id IS NOT NULL OR is_payment = 1)').get(intId(id));
     if (!t) throw new HttpError(404, 'Pagamento não encontrado.');
     return t;
   }
 
+  // Campos próprios de um pagamento avulso (num mensal, vêm da recorrência).
+  function oneOffFields(b, current) {
+    const out = {};
+    if ('supplier_id' in b) {
+      out.supplier_id = b.supplier_id == null ? null : intId(b.supplier_id, 'Fornecedor');
+      if (out.supplier_id && !q('SELECT id FROM suppliers WHERE id = ?').get(out.supplier_id)) bad('Fornecedor inexistente.');
+    }
+    if ('has_boleto' in b) out.has_boleto = b.has_boleto ? 1 : 0;
+    if ('remind' in b) {
+      if (!Array.isArray(b.remind) || b.remind.some((o) => !REMIND_OPTIONS.includes(o))) bad('Lembretes inválidos.');
+      out.remind = [...new Set(b.remind)].sort((x, y) => y - x).join(',');
+    }
+    if ('title' in b) out.title = text(b.title, 'Descrição', 200, true);
+    if (current && current.recurrence_id != null && Object.keys(out).length) bad('Num pagamento mensal, fornecedor, forma e lembretes são os da recorrência.');
+    return out;
+  }
+
+  // Pagamento que não se repete (uma parcela, um serviço pontual): uma tarefa no quadro, no mesmo
+  // esquema dos mensais: documentos, registro em nome de um sócio ou da empresa, lembretes.
+  api.post('/payments', (req, res) => {
+    const b = req.body;
+    const f = oneOffFields({ remind: [3, 0, -1], has_boleto: false, ...b }, null);
+    if (!f.title) bad('Descrição é obrigatória.');
+    const due = dueDate(b.due_date);
+    if (!due) bad('Informe o vencimento.');
+    const amount = b.amount_cents ?? null;
+    if (amount !== null && (!Number.isSafeInteger(amount) || amount <= 0 || amount > 1e11)) bad('Valor inválido.');
+    const categoryId = intId(b.category_id, 'Categoria');
+    if (!q('SELECT id FROM categories WHERE id = ?').get(categoryId)) bad('Categoria inexistente.');
+    const id = tx(() => {
+      const newId = Number(
+        q(
+          `INSERT INTO tasks (category_id, title, description, status, due_date, created_by, amount_cents, occurrence_date, is_payment, supplier_id, has_boleto, remind)
+           VALUES (?, ?, ?, 'todo', ?, ?, ?, ?, 1, ?, ?, ?)`
+        ).run(categoryId, f.title, text(b.description, 'Observação', 5000), due, req.user.id, amount, due, f.supplier_id ?? null, f.has_boleto, f.remind).lastInsertRowid
+      );
+      setAssignees(newId, 'assignees' in b ? b.assignees : [req.user.id]);
+      placeTask(newId, categoryId, null);
+      const supplier = f.supplier_id && q('SELECT name FROM suppliers WHERE id = ?').get(f.supplier_id).name;
+      log(req, 'lançou o pagamento', 'payments', newId, f.title, [amount ? money(amount) : 'sem valor', `vence em ${brDate(due)}`, supplier].filter(Boolean).join(' · '));
+      return newId;
+    });
+    res.status(201).json({ id });
+  });
+
   api.patch('/payments/:id', (req, res) => {
     const t = paymentTask(req.params.id);
     const b = req.body;
+    const own = oneOffFields(b, t);
     tx(() => {
+      for (const [col, v] of Object.entries(own)) q(`UPDATE tasks SET ${col} = ? WHERE id = ?`).run(v, t.id);
+      if ('has_boleto' in own || 'remind' in own) q('DELETE FROM reminders_sent WHERE task_id = ? AND offset_days <> ?').run(t.id, RECEIPT_REMINDER);
+      if (own.title && own.title !== t.title) log(req, 'renomeou o pagamento', 'payments', t.id, own.title, `Antes: ${t.title}`);
       if ('amount_cents' in b) {
         if (b.amount_cents !== null && (!Number.isSafeInteger(b.amount_cents) || b.amount_cents <= 0 || b.amount_cents > 1e11)) bad('Valor inválido.');
         q('UPDATE tasks SET amount_cents = ? WHERE id = ?').run(b.amount_cents, t.id);
@@ -2080,7 +2149,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const files = q('SELECT filename FROM expense_files WHERE expense_id = ?').all(e.id);
     log(req, 'excluiu o gasto', 'expenses', null, e.description, `${money(e.amount_cents)} · pago por ${userName(e.paid_by)}`);
     // Excluir o gasto de um pagamento mensal desfaz o pagamento: o mês volta a constar como a pagar.
-    q("UPDATE tasks SET expense_id = NULL, status = CASE WHEN recurrence_id IS NULL THEN status ELSE 'todo' END WHERE expense_id = ?").run(e.id);
+    q("UPDATE tasks SET expense_id = NULL, status = CASE WHEN recurrence_id IS NULL AND is_payment = 0 THEN status ELSE 'todo' END WHERE expense_id = ?").run(e.id);
     q('DELETE FROM expenses WHERE id = ?').run(e.id);
     files.forEach((f) => fs.rm(path.join(filesDir, f.filename), { force: true }, () => {}));
     res.json({ ok: true });
