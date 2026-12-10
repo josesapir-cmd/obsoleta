@@ -3749,6 +3749,21 @@ function sealLine(q) {
   return out;
 }
 
+// Quem votou numa opção: os avatares ao lado dela, com a contagem (só quando o resultado é visível).
+function optionVoters(q, o) {
+  if (!q.resultado) return null;
+  const who = q.resultado.votos.filter((v) => v.escolhas.includes(o.id));
+  const it = q.resultado.itens && q.resultado.itens.find((x) => x.id === o.id);
+  const names = who.map((v) => voterName(v.user_id));
+  return el(
+    'span',
+    { class: 'poll-opt-votes', 'aria-label': who.length ? `${who.length} voto${who.length > 1 ? 's' : ''}: ${names.join(', ')}` : 'nenhum voto' },
+    it && it.selo !== 'sem_maioria' && el('span', { class: `poll-tag s-${it.selo}` }, it.selo === 'unanimidade' ? 'unanimidade' : 'maioria'),
+    el('span', { class: 'avatars', 'aria-hidden': 'true' }, who.map((v) => avatar(v.user_id))),
+    el('strong', { 'aria-hidden': 'true' }, String(who.length))
+  );
+}
+
 function pollDraft(round, q) {
   const key = `${round.id}/${q.id}`;
   if (!pollUi.drafts.has(key)) {
@@ -3789,7 +3804,7 @@ function pollForm(round, q) {
         if (o.outra && input.checked) comment.focus();
       },
     });
-    return el('label', { class: `poll-opt${o.outra ? ' outra' : ''}` }, input, el('span', null, o.texto));
+    return el('label', { class: `poll-opt${o.outra ? ' outra' : ''}` }, input, el('span', { class: 'poll-opt-text' }, o.texto), optionVoters(q, o));
   });
   const busySaving = pollUi.saving === key;
   return el(
@@ -3829,32 +3844,22 @@ function pollForm(round, q) {
   );
 }
 
-function pollResults(q) {
+// withOptions: sem formulário (rodada encerrada, ou quem não vota), as opções aparecem aqui, só para leitura.
+function pollResults(q, withOptions) {
   const r = q.resultado;
   const s = sealLine(q);
-  const byOption = (id) => r.votos.filter((v) => v.escolhas.includes(id));
-  const max = Math.max(1, r.eleitores);
-  const item = (id) => r.itens && r.itens.find((x) => x.id === id);
   return el(
     'div',
     { class: 'poll-results' },
     el('p', { class: `poll-seal s-${s.seal}` }, el('strong', null, s.label), s.detail.trim() && el('span', null, s.detail.trim())),
-    el(
-      'ul',
-      { class: 'poll-bars' },
-      q.opcoes.map((o) => {
-        const who = byOption(o.id);
-        const it = item(o.id);
-        return el(
-          'li',
-          { class: o.outra ? 'outra' : null },
-          el('div', { class: 'poll-bar-head' }, el('span', null, o.texto), el('strong', null, `${who.length}`), it && it.selo !== 'sem_maioria' && el('span', { class: `poll-tag s-${it.selo}` }, it.selo === 'unanimidade' ? 'unanimidade' : 'maioria')),
-          el('div', { class: 'poll-bar', 'aria-hidden': 'true' }, el('span', { style: { width: `${(who.length / max) * 100}%` } })),
-          who.length > 0 && el('p', { class: 'poll-who' }, who.map((v) => el('span', { class: 'person' }, avatar(v.user_id), voterName(v.user_id))))
-        );
-      }),
-      Object.entries(r.removidas || {}).map(([id, n]) => el('li', { class: 'outra' }, el('div', { class: 'poll-bar-head' }, el('span', null, `Opção removida do arquivo (${id})`), el('strong', null, String(n)))))
-    ),
+    withOptions &&
+      el(
+        'ul',
+        { class: 'poll-opts readonly' },
+        q.opcoes.map((o) => el('li', { class: `poll-opt${o.outra ? ' outra' : ''}` }, el('span', { class: 'poll-opt-text' }, o.texto), optionVoters(q, o)))
+      ),
+    Object.keys(r.removidas || {}).length > 0 &&
+      el('p', { class: 'hint' }, `Votos em opções removidas do arquivo: ${Object.entries(r.removidas).map(([id, n]) => `${id} (${n})`).join(', ')}.`),
     r.votos.some((v) => v.comentario) &&
       el(
         'div',
@@ -3910,7 +3915,7 @@ function pollCard(round, q) {
     open && pollForm(round, q),
     !open && q.meu_voto && el('p', { class: 'hint' }, `Seu voto: ${q.meu_voto.escolhas.map((id) => optionText(q, id)).join('; ')}${q.meu_voto.comentario ? ` — “${q.meu_voto.comentario}”` : ''}`),
     q.visivel
-      ? pollResults(q)
+      ? pollResults(q, !open)
       : el('p', { class: 'poll-hidden' }, polls.pode_votar ? 'O resultado desta questão aparece depois que você votar.' : 'O resultado aparece depois do encerramento.')
   );
 }
