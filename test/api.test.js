@@ -1177,6 +1177,57 @@ test('@todos menciona todas as pessoas ativas, menos quem escreveu', async () =>
   assert.equal(await unseen(others[0]), 1);
 });
 
+test('PDF: visualizador servido pelo sistema e comentários por página', async () => {
+  const ana = client();
+  await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
+  const dora = client();
+  await dora('POST', '/login', { email: 'dora@example.com', password: 'senha-da-dora-123' });
+  const doraId = (await dora('GET', '/me')).body.id;
+
+  // o PDF.js vem do próprio sistema (a política de segurança não deixa buscar fora)
+  const root = base.replace(/\/api$/, '');
+  for (const p of ['/vendor/pdfjs/build/pdf.min.mjs', '/vendor/pdfjs/build/pdf.worker.min.mjs']) {
+    const r = await fetch(root + p);
+    assert.equal(r.status, 200, p);
+    assert.match(r.headers.get('content-type'), /javascript/);
+  }
+  assert.equal((await fetch(root + '/vendor/pdfjs/package.json')).status, 404); // só as pastas necessárias
+  assert.match((await fetch(root + '/')).headers.get('content-security-policy'), /script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'/);
+
+  const folder = (await ana('POST', '/folders', { name: 'Contratos PDF' })).body.id;
+  const up = await fetch(`${base}/folders/${folder}/files`, { method: 'POST', headers: { 'X-Requested-With': 'obsoleta', 'X-File-Name': 'contrato.pdf', cookie: ana.cookie() }, body: Buffer.from('%PDF-1.7 contrato') });
+  const file = (await up.json()).id;
+  // o PDF abre no navegador e aceita leitura por partes (o visualizador carrega só o que precisa)
+  const part = await fetch(`${base}/files/${file}`, { headers: { cookie: ana.cookie(), Range: 'bytes=0-4' } });
+  assert.equal(part.status, 206);
+  assert.equal(await part.text(), '%PDF-');
+
+  // comentários: com página, sem página (o documento inteiro); página só em arquivo
+  assert.equal((await ana('POST', '/comments', { kind: 'file', id: file, body: 'Cláusula 4 está errada, @Dora', page: 3 })).status, 201);
+  assert.equal((await ana('POST', '/comments', { kind: 'file', id: file, body: 'Revisar o contrato todo' })).status, 201);
+  assert.equal((await ana('POST', '/comments', { kind: 'file', id: file, body: 'x', page: 0 })).status, 400);
+  assert.equal((await ana('POST', '/comments', { kind: 'file', id: file, body: 'x', page: '2' })).status, 400);
+  assert.equal((await ana('POST', '/comments', { kind: 'file', id: 999999, body: 'x', page: 1 })).status, 404);
+  const task = (await ana('POST', '/tasks', { category_id: (await ana('POST', '/categories', { name: 'PDF' })).body.id, title: 't' })).body.id;
+  assert.equal((await ana('POST', '/comments', { kind: 'task', id: task, body: 'x', page: 1 })).status, 400);
+
+  const list = (await dora('GET', `/comments?kind=file&id=${file}`)).body;
+  assert.deepEqual(list.map((c) => [c.page, c.body]), [[3, 'Cláusula 4 está errada, @Dora'], [null, 'Revisar o contrato todo']]);
+  const st = (await dora('GET', '/state')).body;
+  assert.equal(st.files.find((f) => f.id === file).comments, 2);
+  assert.deepEqual(st.mentions.filter((m) => m.kind === 'file').map((m) => [m.target_id, m.page]), [[file, 3]]);
+  const feed = (await dora('GET', '/activity')).body;
+  assert.ok(feed.some((a) => a.kind === 'files' && a.target_id === file && a.title === 'contrato.pdf' && a.detail.startsWith('Página 3: Cláusula 4')));
+  const found = (await dora('GET', '/search?q=clausula')).body;
+  assert.deepEqual(found.map((c) => [c.kind, c.target_id, c.page]), [['file', file, 3]]);
+  assert.ok(doraId);
+
+  // excluir o arquivo leva os comentários junto
+  assert.equal((await ana('DELETE', `/files/${file}`)).status, 200);
+  assert.equal((await ana('GET', `/comments?kind=file&id=${file}`)).status, 404);
+  assert.equal((await dora('GET', '/state')).body.mentions.filter((m) => m.kind === 'file').length, 0);
+});
+
 test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
   const ana = client(); // admin
   await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });

@@ -667,18 +667,26 @@ function mentionSuggest(textarea) {
 
 // Conversa de um item (tarefa, referência): lista de comentários e caixa para escrever, com menções,
 // reações e anexos. Devolve os dois blocos para quem for exibi-los (um modal, o painel de um pagamento).
-function commentThread({ kind, id, onQueue = () => {} }) {
+// Num PDF, os comentários têm página: page() diz em que página um comentário novo entra (null: o
+// documento todo), filter() escolhe os que aparecem, onPage(n) leva o leitor à página de um comentário
+// e onData(lista) recebe todos a cada carga (para contar por página).
+function commentThread({ kind, id, onQueue = () => {}, page = () => null, filter = () => true, onPage = null, onData = () => {}, onSent = () => {}, empty = 'Nenhum comentário ainda.' }) {
   const list = el('ol', { class: 'thread' });
   let shown = '';
+  let all = [];
   let paletteFor = null; // comentário com a paleta de emojis aberta
   const load = async (keepScroll = false) => {
-    let comments;
     try {
-      comments = await api('GET', `/comments?kind=${kind}&id=${id}`);
+      all = await api('GET', `/comments?kind=${kind}&id=${id}`);
     } catch {
       return;
     }
-    const json = JSON.stringify(comments);
+    onData(all);
+    draw(keepScroll);
+  };
+  const draw = (keepScroll = false) => {
+    const comments = all.filter(filter);
+    const json = JSON.stringify([comments, paletteFor, typeof empty === 'function' ? empty() : empty]);
     if (json === shown) return;
     shown = json;
     list.replaceChildren(
@@ -697,6 +705,8 @@ function commentThread({ kind, id, onQueue = () => {} }) {
                   { class: 'comment-head' },
                   el('strong', null, u ? u.name : 'Alguém'),
                   el('span', { class: 'hint' }, fmtWhen(c.created_at)),
+                  onPage && c.page && el('button', { class: 'page-chip', type: 'button', title: `Ir para a página ${c.page}`, onclick: () => onPage(c.page) }, `p. ${c.page}`),
+                  onPage && !c.page && el('span', { class: 'page-chip all' }, 'documento'),
                   (c.user_id === me.id || me.is_admin) &&
                     el(
                       'button',
@@ -718,7 +728,7 @@ function commentThread({ kind, id, onQueue = () => {} }) {
               )
             );
           })
-        : [el('li', { class: 'hint' }, 'Nenhum comentário ainda.')])
+        : [el('li', { class: 'hint' }, typeof empty === 'function' ? empty() : empty)])
     );
     if (keepScroll !== true) list.scrollTop = list.scrollHeight;
   };
@@ -782,7 +792,7 @@ function commentThread({ kind, id, onQueue = () => {} }) {
         return el(
           'span',
           { class: `c-file${image ? ' image' : ''}` },
-          el('a', { href, target: '_blank', rel: 'noopener', title: `${f.name} · ${fmtSize(f.size)}` }, image ? el('img', { src: href, alt: f.name, loading: 'lazy' }) : `📎 ${f.name}`),
+          el('a', { href, target: '_blank', rel: 'noopener', 'data-pdf': isPdfName(f.name) ? f.name : null, title: `${f.name} · ${fmtSize(f.size)}` }, image ? el('img', { src: href, alt: f.name, loading: 'lazy' }) : `📎 ${f.name}`),
           !image && el('span', { class: 'hint' }, fmtSize(f.size)),
           mine &&
             el(
@@ -881,7 +891,7 @@ function commentThread({ kind, id, onQueue = () => {} }) {
           try {
             // Se uma tentativa anterior publicou o texto mas não os anexos, só os anexos são reenviados.
             if (!pendingComment) {
-              pendingComment = (await api('POST', '/comments', { kind, id, body: input.value, with_files: queue.length > 0 })).id;
+              pendingComment = (await api('POST', '/comments', { kind, id, body: input.value, with_files: queue.length > 0, page: page() ?? undefined })).id;
               input.value = '';
             }
             while (queue.length) {
@@ -899,6 +909,7 @@ function commentThread({ kind, id, onQueue = () => {} }) {
               drawQueue();
             }
             pendingComment = null;
+            onSent();
           } catch (ex) {
             err.textContent = ex.message;
           }
@@ -929,6 +940,8 @@ function commentThread({ kind, id, onQueue = () => {} }) {
     list,
     form,
     load,
+    redraw: () => draw(true), // depois de mudar o filtro, sem buscar de novo
+    focus: () => input.focus(),
     addFiles: addToQueue,
     hasDraft: () => queue.length > 0 || !!input.value.trim(),
     dispose: () => liveListeners.delete(liveLoad),
@@ -1030,7 +1043,7 @@ function paymentInfo(t) {
         : orphan
           ? 'Documentos de pagamento.'
           : `${kind} · ${TONES[payTone(t)].toLowerCase()}${t.amount_cents ? ` · valor previsto ${money(t.amount_cents)}` : ''}`,
-      t.docs.map((f) => el('span', { class: 'attach' }, ' ', el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', title: `${f.kind} · ${fmtSize(f.size)}` }, `📎 ${f.name}`)))
+      t.docs.map((f) => el('span', { class: 'attach' }, ' ', el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', 'data-pdf': isPdfName(f.name) ? f.name : null, title: `${f.kind} · ${fmtSize(f.size)}` }, `📎 ${f.name}`)))
     )
   );
 }
@@ -1132,12 +1145,16 @@ function refView(r) {
   });
 }
 
+const commentTarget = (kind, id) => (kind === 'task' ? state.tasks : kind === 'ref' ? state.refs : state.files).find((x) => x.id === id);
+const targetTitle = (item) => (item ? item.title || item.name : 'item excluído');
+
 function mentionsDialog() {
   const open = (m) => {
-    const item = (m.kind === 'task' ? state.tasks : state.refs).find((x) => x.id === m.target_id);
+    const item = commentTarget(m.kind, m.target_id);
     dlg.close();
     if (!item) return toast('Esse item não existe mais.');
     if (m.kind === 'task') isPayment(item) ? openPayment(item, true) : taskView(item);
+    else if (m.kind === 'file') pdfViewer({ file: item, page: m.page || 1, comments: true });
     else refView(item);
   };
   const dlg = el(
@@ -1154,7 +1171,7 @@ function mentionsDialog() {
       'ul',
       { class: 'mention-list' },
       state.mentions.map((m) => {
-        const item = (m.kind === 'task' ? state.tasks : state.refs).find((x) => x.id === m.target_id);
+        const item = commentTarget(m.kind, m.target_id);
         const u = userById(m.user_id);
         return el(
           'li',
@@ -1162,7 +1179,7 @@ function mentionsDialog() {
           el(
             'button',
             { type: 'button', onclick: () => open(m) },
-            el('strong', null, `${u ? u.name : 'Alguém'} em “${item ? item.title : 'item excluído'}”`),
+            el('strong', null, `${u ? u.name : 'Alguém'} em “${targetTitle(item)}”${m.page ? `, página ${m.page}` : ''}`),
             el('span', { class: 'hint' }, ` · ${fmtWhen(m.created_at)}`),
             el('span', { class: 'excerpt' }, m.body.length > 160 ? `${m.body.slice(0, 160)}…` : m.body)
           )
@@ -1278,9 +1295,16 @@ function spotlight() {
       if (mine !== seq) return; // a pessoa já digitou outra coisa
       const extra = comments
         .map((c) => {
-          const item = (c.kind === 'task' ? state.tasks : state.refs).find((x) => x.id === c.target_id);
+          const item = commentTarget(c.kind, c.target_id);
           const u = userById(c.user_id);
-          return item && { type: 'Comentário', title: c.body, sub: `${u ? u.name : 'Alguém'} em “${item.title}”`, open: () => (c.kind === 'task' ? taskView(item) : refView(item)) };
+          return (
+            item && {
+              type: 'Comentário',
+              title: c.body,
+              sub: `${u ? u.name : 'Alguém'} em “${targetTitle(item)}”${c.page ? `, página ${c.page}` : ''}`,
+              open: () => (c.kind === 'task' ? taskView(item) : c.kind === 'file' ? pdfViewer({ file: item, page: c.page || 1, comments: true }) : refView(item)),
+            }
+          );
         })
         .filter(Boolean);
       results = [...local, ...extra];
@@ -1342,7 +1366,13 @@ function openActivityTarget(a) {
     go('refs', '#referencias');
     return refView(r);
   }
-  if (a.kind === 'files' || a.kind === 'folders') return go('files', '#arquivos');
+  if (a.kind === 'files' || a.kind === 'folders') {
+    go('files', '#arquivos');
+    const f = a.kind === 'files' && state.files.find((x) => x.id === a.target_id);
+    const page = /^Página (\d+):/.exec(a.detail || '');
+    if (f && f.ext === 'pdf' && a.text === 'comentou em') pdfViewer({ file: f, page: page ? Number(page[1]) : 1, comments: true });
+    return;
+  }
   if (a.kind === 'expenses') {
     finUi.area = 'ledger';
     return go('ledger', '#conta');
@@ -2108,6 +2138,384 @@ function folderDialog(folder) {
   });
 }
 
+// ---------- visualizador de PDF, com comentários por página ----------
+// O PDF.js (o motor de PDF do Firefox) vem do próprio sistema, carregado só na primeira vez que alguém
+// abre um PDF. Arquivos da aba Arquivos têm conversa por página; os outros PDFs (boletos, anexos)
+// abrem só para leitura.
+
+let pdfjsReady = null;
+function loadPdfjs() {
+  pdfjsReady ||= import('/vendor/pdfjs/build/pdf.min.mjs').then((lib) => {
+    lib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/build/pdf.worker.min.mjs';
+    return lib;
+  });
+  pdfjsReady.catch(() => {
+    pdfjsReady = null; // falhou (rede, deploy no meio): tenta de novo na próxima vez
+  });
+  return pdfjsReady;
+}
+
+// Links para PDFs anexados (boleto, comprovante, anexo de comentário) abrem no visualizador.
+const isPdfName = (name) => /\.pdf$/i.test(name || '');
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[data-pdf]');
+  if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  const file = a.dataset.fileId && state.files.find((f) => f.id === Number(a.dataset.fileId));
+  pdfViewer(file ? { file } : { url: a.getAttribute('href'), name: a.dataset.pdf });
+});
+
+// opts: { file } (aba Arquivos, com comentários) ou { url, name } (só leitura); page: onde abrir;
+// comments: abrir já com a conversa à vista (no celular, ela fica recolhida).
+async function pdfViewer({ file, url, name, page = 1, comments = false }) {
+  const src = file ? `/api/files/${file.id}` : url;
+  const title = file ? file.name : name;
+  const ui = { page, total: 0, zoom: 1, mode: 'page', docWide: false, side: comments || matchMedia('(min-width: 900px)').matches, perPage: new Map(), general: 0 };
+  let pdf = null;
+  let thread = null;
+  const pages = []; // { box, canvas, badge, w, h, task, rendered }
+  const scroller = el('div', { class: 'pdfv-pages', tabIndex: -1 });
+  const pageInput = el('input', { type: 'text', inputMode: 'numeric', class: 'pdfv-pagenum', value: String(page), 'aria-label': 'Página' });
+  const totalLabel = el('span', { class: 'hint' });
+  const zoomLabel = el('span', { class: 'pdfv-zoom hint' }, '100%');
+  const status = el('p', { class: 'pdfv-status hint' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), ' Carregando o PDF…');
+  scroller.append(status);
+
+  // ----- conversa por página -----
+  let side = null;
+  let modeBtns = null;
+  let composerNote = null;
+  let sideToggle = null;
+  const docWide = el('input', {
+    type: 'checkbox',
+    onchange: () => {
+      ui.docWide = docWide.checked;
+      paintComposer();
+    },
+  });
+  if (file) {
+    thread = commentThread({
+      kind: 'file',
+      id: file.id,
+      page: () => (ui.docWide ? null : ui.page),
+      filter: (c) => (ui.mode === 'all' ? true : c.page === ui.page),
+      onPage: (n) => goTo(n),
+      onData: (list) => {
+        ui.perPage = new Map();
+        ui.general = 0;
+        for (const c of list) {
+          if (c.page) ui.perPage.set(c.page, (ui.perPage.get(c.page) || 0) + 1);
+          else ui.general += 1;
+        }
+        paintCounts();
+      },
+      // Depois de um comentário sobre o documento todo, o próximo volta a ser da página.
+      onSent: () => {
+        ui.docWide = false;
+        docWide.checked = false;
+        paintComposer();
+      },
+      empty: () => (ui.mode === 'all' ? 'Nenhum comentário neste documento ainda.' : `Nenhum comentário na página ${ui.page}.`),
+    });
+    const modeBtn = (mode) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          onclick: () => {
+            ui.mode = mode;
+            paintCounts();
+            thread.redraw();
+          },
+        },
+        ''
+      );
+    modeBtns = { page: modeBtn('page'), all: modeBtn('all') };
+    composerNote = el('p', { class: 'pdfv-target hint' });
+    side = el(
+      'aside',
+      { class: 'pdfv-side', 'aria-label': 'Comentários' },
+      el('div', { class: 'pdfv-side-head' }, el('h3', null, 'Comentários'), el('div', { class: 'seg small', role: 'group', 'aria-label': 'Quais comentários' }, modeBtns.page, modeBtns.all)),
+      thread.list,
+      el('div', { class: 'pdfv-composer' }, el('div', { class: 'pdfv-target-row' }, composerNote, el('label', { class: 'check hint' }, docWide, 'sobre o documento todo')), thread.form)
+    );
+    // Arquivo solto sobre a conversa vira anexo do comentário.
+    side.addEventListener('dragover', (e) => hasFiles(e) && e.preventDefault());
+    side.addEventListener('drop', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      thread.addFiles(e.dataTransfer.files);
+    });
+    sideToggle = el('button', { class: 'btn pdfv-side-toggle', type: 'button', 'aria-expanded': String(ui.side), onclick: () => setSide(!ui.side) });
+  }
+  function paintComposer() {
+    if (!composerNote) return;
+    composerNote.textContent = ui.docWide ? 'Comentário sobre o documento todo' : `Comentário na página ${ui.page}`;
+  }
+  function paintCounts() {
+    if (!file) return;
+    const here = ui.perPage.get(ui.page) || 0;
+    const total = [...ui.perPage.values()].reduce((a, b) => a + b, 0) + ui.general;
+    modeBtns.page.textContent = `Página ${ui.page}${here ? ` (${here})` : ''}`;
+    modeBtns.all.textContent = `Todos${total ? ` (${total})` : ''}`;
+    for (const [k, b] of Object.entries(modeBtns)) {
+      b.classList.toggle('on', ui.mode === k);
+      b.setAttribute('aria-pressed', String(ui.mode === k));
+    }
+    sideToggle.textContent = `💬 ${ui.side ? 'Ocultar' : 'Comentários'}${total && !ui.side ? ` (${total})` : ''}`;
+    pages.forEach((p, i) => {
+      const n = ui.perPage.get(i + 1) || 0;
+      p.badge.hidden = !n;
+      p.badge.textContent = `💬 ${n}`;
+      p.badge.setAttribute('aria-label', `${n} comentário${n > 1 ? 's' : ''} na página ${i + 1}`);
+    });
+  }
+  function setSide(open) {
+    ui.side = open;
+    dlg.classList.toggle('side-open', open);
+    if (sideToggle) sideToggle.setAttribute('aria-expanded', String(open));
+    paintCounts();
+    requestAnimationFrame(() => {
+      if (open && thread) thread.list.scrollTop = thread.list.scrollHeight;
+      fit(); // a área das páginas mudou de largura
+    });
+  }
+
+  // ----- páginas -----
+  const baseScale = () => {
+    if (!pages.length) return 1;
+    const room = scroller.clientWidth - 32;
+    return Math.max(0.25, Math.min(room / pages[0].w, 1.4)); // largura da tela, sem passar de 140%
+  };
+  let scale = 1;
+  function layout() {
+    const s = baseScale() * ui.zoom;
+    scale = s;
+    for (const p of pages) {
+      p.box.style.width = `${Math.floor(p.w * s)}px`;
+      p.box.style.height = `${Math.floor(p.h * s)}px`;
+      if (p.rendered && p.rendered !== s) {
+        if (p.task) p.task.cancel();
+        p.rendered = 0;
+      }
+    }
+    zoomLabel.textContent = `${Math.round(s * 100)}%`;
+  }
+  function fit() {
+    if (!pages.length) return;
+    const keep = ui.page;
+    layout();
+    goTo(keep, false);
+    queueRender();
+  }
+  async function renderPage(i) {
+    const p = pages[i];
+    if (p.rendered === scale || p.busy) return;
+    p.busy = true;
+    const s = scale;
+    try {
+      const pg = await pdf.getPage(i + 1);
+      const vp = pg.getViewport({ scale: s });
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const canvas = el('canvas', { class: 'pdfv-canvas', 'aria-hidden': 'true' });
+      canvas.width = Math.floor(vp.width * dpr);
+      canvas.height = Math.floor(vp.height * dpr);
+      canvas.style.width = `${Math.floor(vp.width)}px`;
+      canvas.style.height = `${Math.floor(vp.height)}px`;
+      p.task = pg.render({ canvas, viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null });
+      await p.task.promise;
+      if (s !== scale) return; // o zoom mudou no meio: a próxima rodada desenha de novo
+      p.canvas.replaceWith(canvas);
+      p.canvas = canvas;
+      p.rendered = s;
+    } catch (e) {
+      if (e && e.name !== 'RenderingCancelledException') console.warn(`Página ${i + 1}: ${e.message}`);
+    } finally {
+      p.busy = false;
+      p.task = null;
+    }
+  }
+  // Desenha as páginas à vista e as vizinhas; as distantes são apagadas para poupar memória.
+  let renderTimer = null;
+  function queueRender() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(async () => {
+      const top = scroller.scrollTop;
+      const bottom = top + scroller.clientHeight;
+      const near = [];
+      pages.forEach((p, i) => {
+        const a = p.box.offsetTop;
+        const b = a + p.box.offsetHeight;
+        if (b > top - 1200 && a < bottom + 1200) near.push(i);
+        else if (p.rendered && Math.abs(i + 1 - ui.page) > 8) {
+          const blank = el('div', { class: 'pdfv-canvas blank' });
+          p.canvas.replaceWith(blank);
+          p.canvas = blank;
+          p.rendered = 0;
+        }
+      });
+      near.sort((x, y) => Math.abs(x + 1 - ui.page) - Math.abs(y + 1 - ui.page));
+      for (const i of near) await renderPage(i);
+    }, 60);
+  }
+  function currentFromScroll() {
+    const mid = scroller.scrollTop + scroller.clientHeight * 0.35;
+    let n = 1;
+    for (let i = 0; i < pages.length; i++) if (pages[i].box.offsetTop <= mid) n = i + 1;
+    return n;
+  }
+  function setPage(n) {
+    if (n === ui.page) return;
+    ui.page = n;
+    if (document.activeElement !== pageInput) pageInput.value = String(n);
+    paintComposer();
+    paintCounts();
+    if (thread && ui.mode === 'page') thread.redraw();
+  }
+  function goTo(n, smooth = true) {
+    if (!pages.length) return;
+    n = Math.min(Math.max(1, n), pages.length);
+    scroller.scrollTo({ top: pages[n - 1].box.offsetTop - 12, behavior: smooth ? 'smooth' : 'auto' });
+    pageInput.value = String(n);
+    setPage(n);
+  }
+  scroller.addEventListener('scroll', () => {
+    if (!pages.length) return;
+    setPage(currentFromScroll());
+    queueRender();
+  });
+
+  const zoomBy = (f) => () => {
+    ui.zoom = Math.min(Math.max(ui.zoom * f, 0.3), 4);
+    fit();
+  };
+  pageInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const n = parseInt(pageInput.value, 10);
+    if (n) goTo(n);
+    else pageInput.value = String(ui.page);
+  });
+  pageInput.addEventListener('blur', () => {
+    pageInput.value = String(ui.page);
+  });
+
+  const dlg = el(
+    'dialog',
+    { class: `modal pdfv${file ? ' has-side' : ''}`, 'aria-label': title },
+    el(
+      'header',
+      { class: 'pdfv-bar' },
+      el('h2', { class: 'pdfv-title', title }, title),
+      el(
+        'div',
+        { class: 'pdfv-tools' },
+        el('button', { class: 'btn', type: 'button', 'aria-label': 'Página anterior', title: 'Página anterior', onclick: () => goTo(ui.page - 1) }, '‹'),
+        el('span', { class: 'pdfv-pager' }, pageInput, totalLabel),
+        el('button', { class: 'btn', type: 'button', 'aria-label': 'Próxima página', title: 'Próxima página', onclick: () => goTo(ui.page + 1) }, '›'),
+        el('span', { class: 'pdfv-sep', 'aria-hidden': 'true' }),
+        el('button', { class: 'btn', type: 'button', 'aria-label': 'Diminuir', title: 'Diminuir', onclick: zoomBy(1 / 1.2) }, '−'),
+        zoomLabel,
+        el('button', { class: 'btn', type: 'button', 'aria-label': 'Aumentar', title: 'Aumentar', onclick: zoomBy(1.2) }, '+'),
+        el(
+          'button',
+          {
+            class: 'btn pdfv-fit',
+            type: 'button',
+            title: 'Ajustar à largura',
+            onclick: () => {
+              ui.zoom = 1;
+              fit();
+            },
+          },
+          'Largura'
+        ),
+        el('a', { class: 'btn', href: `${src}${src.includes('?') ? '&' : '?'}download`, title: 'Baixar o arquivo' }, 'Baixar'),
+        sideToggle,
+        el('button', { class: 'icon pdfv-close', type: 'button', 'aria-label': 'Fechar', title: 'Fechar (Esc)', onclick: () => dlg.close() }, '✕')
+      )
+    ),
+    el('div', { class: 'pdfv-body' }, scroller, side)
+  );
+
+  // Setas e PgUp/PgDn trocam de página, a não ser que a pessoa esteja escrevendo.
+  dlg.addEventListener('keydown', (e) => {
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+    const step = { ArrowRight: 1, ArrowLeft: -1, PageDown: 1, PageUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    goTo(ui.page + step);
+  });
+  const onResize = () => fit();
+  window.addEventListener('resize', onResize);
+  let loading = null;
+  dlg.addEventListener('close', () => {
+    window.removeEventListener('resize', onResize);
+    clearTimeout(renderTimer);
+    if (thread) thread.dispose();
+    if (loading) loading.destroy().catch(() => {});
+    dlg.remove();
+    if (file) refresh(true);
+  });
+  document.body.append(dlg);
+  dlg.showModal();
+  setSide(ui.side);
+  paintComposer();
+  if (thread) {
+    thread.load();
+    api('POST', '/comments/seen', { kind: 'file', id: file.id }).catch(() => {});
+  }
+
+  try {
+    const lib = await loadPdfjs();
+    loading = lib.getDocument({
+      url: src,
+      cMapUrl: '/vendor/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+      wasmUrl: '/vendor/pdfjs/wasm/',
+      iccUrl: '/vendor/pdfjs/iccs/',
+    });
+    pdf = await loading.promise;
+    if (!dlg.isConnected) return;
+    totalLabel.textContent = `de ${pdf.numPages}`;
+    // Tamanho de cada página (podem variar, como num anexo em paisagem), para a rolagem não pular.
+    const sizes = [];
+    for (let i = 1; i <= pdf.numPages; i += 20) {
+      const chunk = await Promise.all(
+        Array.from({ length: Math.min(20, pdf.numPages - i + 1) }, (_, k) => pdf.getPage(i + k).then((pg) => pg.getViewport({ scale: 1 })))
+      );
+      sizes.push(...chunk);
+      if (!dlg.isConnected) return;
+    }
+    status.remove();
+    sizes.forEach((vp, i) => {
+      const canvas = el('div', { class: 'pdfv-canvas blank' });
+      const badge = el('button', { class: 'pdfv-badge', type: 'button', hidden: true, onclick: () => openPageComments(i + 1) });
+      const box = el('div', { class: 'pdfv-page', 'data-page': String(i + 1) }, canvas, el('span', { class: 'pdfv-pageno', 'aria-hidden': 'true' }, String(i + 1)), file && badge);
+      pages.push({ box, canvas, badge, w: vp.width, h: vp.height, rendered: 0 });
+      scroller.append(box);
+    });
+    paintCounts();
+    layout();
+    goTo(page, false);
+    queueRender();
+  } catch (e) {
+    if (!dlg.isConnected) return;
+    const why = e && e.name === 'PasswordException' ? 'Este PDF é protegido por senha e não pode ser aberto aqui.' : 'Não foi possível abrir este PDF aqui.';
+    status.replaceChildren(why, ' ', el('a', { href: `${src}${src.includes('?') ? '&' : '?'}download` }, 'Baixar o arquivo'));
+  }
+
+  function openPageComments(n) {
+    goTo(n);
+    ui.mode = 'page';
+    setSide(true);
+    paintCounts();
+    thread.redraw();
+    thread.focus();
+  }
+}
+
 function fileRow(f) {
   const ext = f.ext ? f.ext.slice(0, 4).toUpperCase() : '—'; // a extensão guardada, não a do nome (que pode ter sido tirada)
   const by = userById(f.uploaded_by);
@@ -2118,8 +2526,13 @@ function fileRow(f) {
     el(
       'div',
       { class: 'file-main' },
-      el('a', { href: `/api/files/${f.id}`, target: '_blank', rel: 'noopener' }, f.name),
-      el('p', { class: 'hint' }, [fmtSize(f.size), fmtWhen(f.created_at).slice(0, 5), by && `por ${by.name}`].filter(Boolean).join(' · '))
+      el('a', { href: `/api/files/${f.id}`, target: '_blank', rel: 'noopener', 'data-pdf': f.ext === 'pdf' ? f.name : null, 'data-file-id': f.ext === 'pdf' ? String(f.id) : null }, f.name),
+      el(
+        'p',
+        { class: 'hint' },
+        [fmtSize(f.size), fmtWhen(f.created_at).slice(0, 5), by && `por ${by.name}`].filter(Boolean).join(' · '),
+        f.comments > 0 && el('button', { class: 'linklike file-talk', type: 'button', title: 'Ver os comentários', onclick: () => pdfViewer({ file: f, comments: true }) }, ` · 💬 ${f.comments}`)
+      )
     ),
     el('a', { class: 'icon', href: `/api/files/${f.id}?download`, title: 'Baixar', 'aria-label': `Baixar ${f.name}` }, '↓'),
     el('button', { class: 'icon', type: 'button', title: 'Editar arquivo', 'aria-label': `Editar ${f.name}`, onclick: () => fileDialog(f) }, '⋯')
@@ -2732,7 +3145,7 @@ function docSlot(t, kind, hint) {
         'div',
         { class: 'pay-doc' },
         lineIcon('M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5'),
-        el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener' }, f.name),
+        el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', 'data-pdf': isPdfName(f.name) ? f.name : null }, f.name),
         el('span', { class: 'hint' }, fmtSize(f.size)),
         (f.uploaded_by === me.id || me.is_admin) &&
           el(
@@ -3396,12 +3809,12 @@ function expenseRow(e) {
         payer && el('span', { class: 'person' }, avatar(e.paid_by), payer.name),
         e.settled_at && el('span', { class: 'tag' }, 'acertado'),
         payment && el('button', { class: 'btn quiet small', type: 'button', title: 'Abrir o pagamento', onclick: () => openPayment(payment) }, payment.recurrence_id != null ? '↻ pagamento do mês' : 'ver pagamento'),
-        payment && docsOf(payment, 'comprovante').map((f) => el('span', { class: 'attach' }, el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', title: fmtSize(f.size) }, `📎 ${f.name}`))),
+        payment && docsOf(payment, 'comprovante').map((f) => el('span', { class: 'attach' }, el('a', { href: `/api/payment-files/${f.id}`, target: '_blank', rel: 'noopener', 'data-pdf': isPdfName(f.name) ? f.name : null, title: fmtSize(f.size) }, `📎 ${f.name}`))),
         e.files.map((f) =>
           el(
             'span',
             { class: 'attach' },
-            el('a', { href: `/api/expense-files/${f.id}`, target: '_blank', rel: 'noopener', title: fmtSize(f.size) }, `📎 ${f.name}`),
+            el('a', { href: `/api/expense-files/${f.id}`, target: '_blank', rel: 'noopener', 'data-pdf': isPdfName(f.name) ? f.name : null, title: fmtSize(f.size) }, `📎 ${f.name}`),
             editable &&
               el(
                 'button',

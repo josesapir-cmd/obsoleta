@@ -980,3 +980,50 @@ main.people > .hint { padding: 0 16px 24px; }
   .board { scroll-snap-type: x proximity; }
   .column { scroll-snap-align: center; }
 }
+
+/* ---------- visualizador de PDF ---------- */
+.modal.pdfv { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; background: var(--paper); }
+.modal.pdfv[open] { display: flex; flex-direction: column; }
+.pdfv-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.pdfv-title { flex: 1 1 200px; min-width: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdfv-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pdfv-tools .btn { min-height: 36px; padding: 4px 10px; display: inline-flex; align-items: center; justify-content: center; line-height: 1.2; }
+.pdfv-pager { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.pdfv-pagenum { width: 3.2em; text-align: center; padding: 6px 4px; min-height: 36px; }
+.pdfv-zoom { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; }
+.pdfv-sep { width: 1px; height: 24px; background: var(--line); margin: 0 4px; }
+.pdfv-close { margin-left: 4px; }
+.pdfv-body { flex: 1; min-height: 0; display: flex; }
+.pdfv-pages { position: relative; flex: 1; min-width: 0; overflow: auto; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 16px; background: #8a8277; outline: none; overscroll-behavior: contain; }
+@media (prefers-color-scheme: dark) { .pdfv-pages { background: #11100e; } }
+.pdfv-status { color: #fff; background: rgb(0 0 0 / 0.35); padding: 10px 14px; border-radius: 8px; margin: auto; }
+.pdfv-status a { color: #fff; }
+.pdfv-page { position: relative; flex: none; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 0.35); }
+.pdfv-canvas { display: block; }
+.pdfv-canvas.blank { width: 100%; height: 100%; }
+.pdfv-pageno { position: absolute; left: -2px; bottom: -20px; font-size: 11px; color: rgb(255 255 255 / 0.85); }
+.pdfv-badge { position: absolute; top: 8px; right: 8px; border: 0; border-radius: 999px; padding: 4px 9px; background: var(--accent); color: var(--accent-ink); font-weight: 600; font-size: 13px; cursor: pointer; box-shadow: 0 1px 3px rgb(0 0 0 / 0.3); white-space: nowrap; }
+.pdfv-badge[hidden] { display: none; }
+.pdfv-side { flex: none; width: 380px; max-width: 100%; display: none; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--surface); border-left: 1px solid var(--line); min-height: 0; }
+.pdfv.side-open .pdfv-side { display: flex; }
+.pdfv-side-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pdfv-side-head h3 { flex: 1; margin: 0; font: 600 12px var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.pdfv-side .thread { flex: 1; max-height: none; min-height: 60px; }
+.pdfv-composer { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; }
+.pdfv-composer .composer { display: flex; flex-direction: column; gap: 8px; }
+.pdfv-target-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; }
+.pdfv-target { margin: 0; font-weight: 600; color: var(--ink); }
+.page-chip { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 0 8px; font-size: 12px; color: var(--accent); cursor: pointer; }
+.page-chip:hover { border-color: var(--accent); }
+.page-chip.all { color: var(--muted); cursor: default; }
+.file-talk { text-decoration: none; font-size: 13px; }
+@media (max-width: 899px) {
+  .pdfv-body { flex-direction: column; }
+  .pdfv-pages { padding: 10px 6px; }
+  .pdfv-side { width: auto; max-height: 55dvh; border-left: 0; border-top: 1px solid var(--line); }
+  .pdfv-sep, .pdfv-zoom, .pdfv-tools .pdfv-fit { display: none; }
+  .pdfv-bar { padding: 6px 8px; gap: 6px; }
+  .pdfv-title { font-size: 16px; flex-basis: 100%; }
+  .pdfv-tools { gap: 4px; }
+  .pdfv-tools .btn { min-height: 40px; padding: 4px 9px; }
+}

@@ -689,6 +689,9 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     if (fixed) console.log(`Migração: ${fixed} arquivo(s) sem extensão no nome voltam a baixar com a extensão certa.`);
   }
 
+  // Comentários em PDFs da aba Arquivos guardam a página a que se referem.
+  if (!db.prepare('PRAGMA table_info(comments)').all().some((c) => c.name === 'page')) db.exec('ALTER TABLE comments ADD COLUMN page INTEGER');
+
   // Migração: Instagram das casas da pesquisa de cardápios.
   if (!db.prepare('PRAGMA table_info(market_houses)').all().some((c) => c.name === 'instagram')) {
     db.exec("ALTER TABLE market_houses ADD COLUMN instagram TEXT NOT NULL DEFAULT ''");
@@ -766,7 +769,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   app.use((req, res, next) => {
     res.set({
       'Content-Security-Policy':
-        "default-src 'self'; img-src 'self' data: https:; frame-src https://www.instagram.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob: https:; frame-src https://www.instagram.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'X-Robots-Tag': 'noindex, nofollow',
@@ -777,6 +780,11 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
 
   // Sempre revalida (ETag): depois de um deploy, ninguém fica preso a uma versão antiga da tela.
   app.use(express.static(path.join(__dirname, 'public'), { cacheControl: false, setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
+  // Visualizador de PDF: só as partes do PDF.js que o navegador usa (código, fontes, mapas, decodificadores).
+  const pdfjs = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  for (const dir of ['build', 'cmaps', 'standard_fonts', 'wasm', 'iccs']) {
+    app.use(`/vendor/pdfjs/${dir}`, express.static(path.join(pdfjs, dir), { index: false, cacheControl: false, setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
+  }
 
   // Identifica a versão da interface; muda a cada deploy que altere a pasta public.
   const publicDir = path.join(__dirname, 'public');
@@ -1103,7 +1111,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       activity_unread: q('SELECT COUNT(*) AS n FROM activity WHERE id > ? AND user_id <> ?').get(req.user.activity_seen, req.user.id).n,
       reactions,
       mentions: q(
-        `SELECT c.id AS comment_id, c.kind, c.target_id, c.user_id, c.body, c.created_at
+        `SELECT c.id AS comment_id, c.kind, c.target_id, c.page, c.user_id, c.body, c.created_at
          FROM comment_mentions m JOIN comments c ON c.id = m.comment_id
          WHERE m.user_id = ? AND m.seen = 0 ORDER BY c.id DESC`
       ).all(req.user.id),
@@ -1126,7 +1134,9 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       expenses: q('SELECT id, date, description, amount_cents, paid_by, note, settled_at, created_by FROM expenses ORDER BY date DESC, id DESC')
         .all()
         .map((e) => ({ ...e, files: receipts.get(e.id) || [] })),
-      files: q('SELECT id, folder_id, name, ext, size, uploaded_by, created_at FROM files ORDER BY name COLLATE NOCASE').all(),
+      files: q('SELECT id, folder_id, name, ext, size, uploaded_by, created_at FROM files ORDER BY name COLLATE NOCASE')
+        .all()
+        .map((f) => ({ ...f, comments: counts.get(`file:${f.id}`) || 0 })),
       refs: q(
         `SELECT id, theme_id, title, url, note, created_by, preview_title, preview_desc, preview_image, preview_site
          FROM refs ORDER BY title COLLATE NOCASE`
@@ -1593,6 +1603,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const f = q('SELECT name, filename FROM files WHERE id = ?').get(id);
     if (f) {
       log(req, 'excluiu o arquivo', 'files', null, f.name);
+      deleteComments('file', id);
       q('DELETE FROM files WHERE id = ?').run(id);
       fs.rm(path.join(filesDir, f.filename), { force: true }, () => {});
     }
@@ -2561,7 +2572,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const terms = fold(typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '').split(/\s+/).filter(Boolean);
     if (!terms.length) return res.json([]);
     const out = [];
-    for (const c of q('SELECT id, kind, target_id, user_id, body, created_at FROM comments ORDER BY id DESC').iterate()) {
+    for (const c of q('SELECT id, kind, target_id, page, user_id, body, created_at FROM comments ORDER BY id DESC').iterate()) {
       const hay = fold(c.body);
       if (!terms.every((t) => hay.includes(t))) continue;
       const at = Math.max(0, hay.indexOf(terms[0]) - 40);
@@ -2573,7 +2584,8 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
 
   // ---------- comentários ----------
 
-  const TARGETS = { task: 'tasks', ref: 'refs' };
+  const TARGETS = { task: 'tasks', ref: 'refs', file: 'files' };
+  const titleOf = (kind, id) => q(`SELECT ${kind === 'file' ? 'name' : 'title'} AS t FROM ${TARGETS[kind]} WHERE id = ?`).get(id).t;
   function target(kind, id) {
     if (!Object.hasOwn(TARGETS, kind)) bad('Tipo de item inválido.');
     const targetId = intId(id, 'Item');
@@ -2622,7 +2634,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
       files.get(f.comment_id).push({ id: f.id, name: f.name, size: f.size });
     }
     res.json(
-      q('SELECT id, user_id, body, created_at FROM comments WHERE kind = ? AND target_id = ? ORDER BY id')
+      q('SELECT id, user_id, page, body, created_at FROM comments WHERE kind = ? AND target_id = ? ORDER BY id')
         .all(req.query.kind, id)
         .map((c) => ({ ...c, reactions: reactions.get(c.id) || {}, files: files.get(c.id) || [] }))
     );
@@ -2633,12 +2645,19 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     const id = target(b.kind, b.id);
     // Comentário só com anexo pode vir sem texto; os arquivos sobem em seguida, um a um.
     const body = text(b.body, 'Comentário', 5000, !b.with_files);
+    // Página de um PDF: só em arquivos; sem ela, o comentário vale para o documento inteiro.
+    let page = null;
+    if (b.page != null) {
+      if (b.kind !== 'file') bad('Só comentários em arquivos têm página.');
+      page = b.page;
+      if (!Number.isSafeInteger(page) || page < 1 || page > 100000) bad('Página inválida.');
+    }
     const commentId = tx(() => {
       const newId = Number(
-        q('INSERT INTO comments (kind, target_id, user_id, body) VALUES (?, ?, ?, ?)').run(b.kind, id, req.user.id, body).lastInsertRowid
+        q('INSERT INTO comments (kind, target_id, user_id, body, page) VALUES (?, ?, ?, ?, ?)').run(b.kind, id, req.user.id, body, page).lastInsertRowid
       );
-      const title = q(`SELECT title FROM ${TARGETS[b.kind]} WHERE id = ?`).get(id).title;
-      log(req, 'comentou em', TARGETS[b.kind], id, title, body.length > 140 ? `${body.slice(0, 140)}…` : body || '(anexo)');
+      const excerpt = body.length > 140 ? `${body.slice(0, 140)}…` : body || '(anexo)';
+      log(req, 'comentou em', TARGETS[b.kind], id, titleOf(b.kind, id), page ? `Página ${page}: ${excerpt}` : excerpt);
       for (const uid of mentionedUsers(body)) {
         if (uid !== req.user.id) q('INSERT INTO comment_mentions (comment_id, user_id) VALUES (?, ?)').run(newId, uid);
       }
