@@ -1228,6 +1228,22 @@ test('PDF: visualizador servido pelo sistema e comentários por página', async 
   assert.equal((await dora('GET', '/state')).body.mentions.filter((m) => m.kind === 'file').length, 0);
 });
 
+test('aba 3D: o estudo vem do próprio sistema, só para quem entrou, isolado do resto', async () => {
+  const anon = await fetch(`${base}/estudo-3d`);
+  assert.equal(anon.status, 401);
+  const ana = client();
+  await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });
+  const res = await fetch(`${base}/estudo-3d`, { headers: { cookie: ana.cookie() } });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /^text\/html/);
+  const csp = res.headers.get('content-security-policy');
+  assert.match(csp, /sandbox allow-scripts;/); // sem allow-same-origin: não lê cookies nem chama a API
+  assert.match(csp, /default-src 'none'/); // nem busca nada fora
+  assert.match(csp, /frame-ancestors 'self'/);
+  assert.match(await res.text(), /<title>Obsoleta — estudo preliminar em 3D<\/title>/);
+  assert.match((await fetch(base.replace(/\/api$/, '/'))).headers.get('content-security-policy'), /frame-src 'self' https:\/\/www\.instagram\.com/);
+});
+
 test('anexos em comentários: enviar, baixar, permissões e limpeza', async () => {
   const ana = client(); // admin
   await ana('POST', '/login', { email: 'ana@example.com', password: cookieOf.password });

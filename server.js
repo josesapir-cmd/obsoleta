@@ -769,7 +769,7 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
   app.use((req, res, next) => {
     res.set({
       'Content-Security-Policy':
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob: https:; frame-src https://www.instagram.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob: https:; frame-src 'self' https://www.instagram.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'X-Robots-Tag': 'noindex, nofollow',
@@ -969,6 +969,17 @@ function createApp({ dbPath, uploadDir, filesDir, production = false, admin, pre
     req.user = user;
     req.sidHash = sha256(sid);
     next();
+  });
+
+  // Aba 3D: o estudo preliminar da loja, uma página autossuficiente (three.js embutido). Fica isolada
+  // numa moldura sem acesso ao sistema: roda scripts, mas sem a origem do site, sem rede e sem cookies.
+  api.get('/estudo-3d', (req, res) => {
+    res.set({
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; sandbox allow-scripts; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'private, no-cache',
+    });
+    res.sendFile(path.join(__dirname, 'assets', 'estudo-3d.html'));
   });
 
   const adminOnly = (req, res, next) => {

@@ -9,7 +9,7 @@ let me = null;
 let state = null;
 let stateJson = '';
 let people = null; // lista completa, só para admin
-let view = { '#referencias': 'refs', '#arquivos': 'files', '#conta': 'ledger', '#pagamentos': 'ledger', '#cardapio': 'market', '#catalogo': 'books' }[location.hash] || 'tasks';
+let view = { '#referencias': 'refs', '#arquivos': 'files', '#conta': 'ledger', '#pagamentos': 'ledger', '#cardapio': 'market', '#catalogo': 'books', '#3d': 'model' }[location.hash] || 'tasks';
 let market = null; // dados da aba Cardápio, carregados só quando ela é aberta
 const marketUi = { tipo: 'todas', onlyA: true, selected: null, highlight: null, focus: null };
 let showSettled = false;
@@ -3696,6 +3696,16 @@ function paymentsView() {
   );
 }
 
+// ---------- 3D: estudo preliminar da loja ----------
+
+// A moldura é criada uma vez e reaproveitada: redesenhar a tela (atualização ao vivo) não recarrega o
+// modelo nem perde o ângulo de câmera escolhido.
+let modelFrame = null;
+function modelView() {
+  modelFrame ||= el('iframe', { class: 'model-frame', src: '/api/estudo-3d', title: 'Estudo preliminar da loja em 3D', sandbox: 'allow-scripts', allow: 'fullscreen' });
+  return el('main', { class: 'model' }, modelFrame);
+}
+
 // ---------- conta corrente dos sócios ----------
 
 const money = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -5099,6 +5109,7 @@ function render() {
   if (!me) {
     disconnectLive();
     prunePaymentThreads(null, true); // nada de uma sessão passa para a próxima pessoa que entrar
+    modelFrame = null;
     finUi.selected = null;
     finUi.draft = null;
     finUi.scrollLeft = null;
@@ -5136,12 +5147,11 @@ function render() {
       label
     );
 
-  root.replaceChildren(
-    el(
+  const header = el(
       'header',
       { class: 'top' },
       el('span', { class: 'brand' }, 'Obsoleta'),
-      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
+      el('nav', null, tab('tasks', 'Tarefas', '#tarefas'), tab('refs', 'Referências', '#referencias'), tab('files', 'Arquivos', '#arquivos'), tab('ledger', 'Financeiro', finUi.area === 'ledger' ? '#conta' : '#pagamentos'), tab('market', 'Cardápio', '#cardapio'), tab('books', 'Catálogo', '#catalogo'), tab('model', '3D', '#3d'), me.is_admin && tab('people', 'Pessoas', '#pessoas')),
       el('span', { class: 'spacer' }),
       el(
         'button',
@@ -5182,9 +5192,15 @@ function render() {
         },
         'Sair'
       )
-    ),
-    view === 'refs' ? refsView() : view === 'files' ? filesView() : view === 'ledger' ? (finUi.area === 'ledger' ? ledgerView() : paymentsView()) : view === 'market' ? marketView() : view === 'books' ? booksView() : view === 'people' ? peopleView() : tasksView()
-  );
+    );
+  // Na aba 3D, só o topo é redesenhado: tirar a moldura do lugar a recarregaria (e o ângulo escolhido se perderia).
+  const modelShown = view === 'model' && modelFrame && modelFrame.isConnected && root.querySelector('header.top');
+  if (modelShown) root.querySelector('header.top').replaceWith(header);
+  else
+    root.replaceChildren(
+      header,
+      view === 'refs' ? refsView() : view === 'files' ? filesView() : view === 'ledger' ? (finUi.area === 'ledger' ? ledgerView() : paymentsView()) : view === 'market' ? marketView() : view === 'books' ? booksView() : view === 'model' ? modelView() : view === 'people' ? peopleView() : tasksView()
+    );
 
   const board = root.querySelector('.board');
   if (board) board.scrollLeft = scrollLeft;
